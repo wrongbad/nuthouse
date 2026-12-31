@@ -8,7 +8,7 @@ root=$(mktemp -d)
 trap 'rm -rf --one-file-system "$root"' EXIT
 arch=$(dpkg --print-architecture)
 case "$arch" in amd64|arm64) ;; *) exit 2 ;; esac
-debootstrap --include="ca-certificates,linux-image-$arch,initramfs-tools,systemd-sysv,python3,git,e2fsprogs,util-linux" trixie "$root" https://deb.debian.org/debian
+debootstrap --keyring=/usr/share/keyrings/debian-archive-keyring.gpg --include="ca-certificates,linux-image-$arch,initramfs-tools,systemd-sysv,python3,git,e2fsprogs,util-linux" trixie "$root" https://deb.debian.org/debian /usr/share/debootstrap/scripts/sid
 chroot "$root" useradd -m -s /bin/bash dev
 chroot "$root" apt-get clean
 install -m755 launch "$root/opt/"
