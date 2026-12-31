@@ -1,0 +1,81 @@
+# akern-sandbox
+
+Experimental offline Linux project VM launcher for macOS (vfkit) and Linux
+(QEMU/KVM). Python 3.11+, no runtime Python dependencies. This first milestone
+boots a shell by design. Provider VMs, inference transport, automated image
+distribution and akern installation are still to come. No hardware boot has
+been verified yet. Use disposable projects only.
+
+## Inspect before running
+
+From this checkout, install in a virtual environment or use uv.
+
+    uv tool install .
+    akbox --plan
+    akbox --doctor
+
+Both commands print JSON without creating a VM. Doctor exits nonzero for missing
+dependencies. The longer entry point is akern-sandbox. To test the host code
+without installing anything, run python3 -m unittest -v.
+
+## Prepare a base
+
+On a disposable, native-architecture Debian 13 VM with debootstrap,
+ca-certificates, e2fsprogs and systemd installed, review guest/build.sh and run
+the following from this checkout. The builder needs root and Debian mirror access.
+
+    sudo guest/build.sh /tmp/akbox-base
+
+Copy kernel, initrd and root.raw from that new directory to
+~/.local/share/akbox/base/ on the host. Use a private directory outside the
+repository. AKBOX_HOME overrides the parent of base. Keep the base unchanged
+while using derived disks. Use a native uncompressed ARM64 kernel on Apple
+Silicon. Install vfkit on macOS or the matching qemu-system binary on Linux
+with access to /dev/kvm. Use the same APFS volume for base and projects on Mac.
+Linux uses GNU cp with reflink when supported and sparse copy otherwise.
+
+## First session
+
+From a trusted Git checkout with at least one commit, try
+
+    akbox --plan --memory-mib 1024 bash -i
+    akbox --memory-mib 1024 bash -i
+
+Check id, pwd, ls /sys/class/net and df -h /. Create a scratch file,
+exit and run again to check persistence. Only loopback should exist. The
+guest requests poweroff on command exit. The launcher reports hypervisor
+status, which does not confirm guest command success.
+
+Optional .akbox.toml at the repository root
+
+    [vm]
+    cpus = 2
+    memory_mib = 1024
+    disk_gib = 16
+
+CLI flags override the file. For a larger VM try --cpus 8 --memory-mib 20480
+--disk-gib 128 before the guest command. Review resource requests before boot.
+Disk capacity is fixed on first launch. CPU and memory can change on restart.
+
+## Data boundaries
+
+* One persistent raw disk per resolved project path under AKBOX_HOME/projects.
+  A lock excludes concurrent launches. Reusing the path reuses the disk.
+* Initial import uses git archive HEAD, including any committed secrets.
+  No .git history, local edits, untracked files or submodule contents. The
+  project root becomes /home/dev/workspace regardless of starting directory.
+* No host mount, agent forwarding or NIC is configured. The terminal is still
+  connected directly to guest output. Only use trusted host Git metadata,
+  trusted executables and a terminal appropriate for untrusted output.
+* Guest edits stay on the disk. No export, eviction or synchronization yet.
+  Keep backups. Never delete a disk containing work you need. If first boot
+  failed before import, stop the VM and remove only the initialized marker
+  next to disk.raw to resend a snapshot. Existing workspaces skip import.
+
+## Next milestones
+
+1. Verify real boots on both backends and add a guest readiness/exit handshake.
+2. Add reviewed source export and independent session preservation before GC.
+3. Ship verified base artifacts and offline akern installation.
+4. Connect disposable per-provider VMs through an inference-only channel
+   with external egress enforcement and explicit version upgrades.

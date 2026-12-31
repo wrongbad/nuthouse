@@ -1,0 +1,16 @@
+[Unit]
+Description=Interactive akbox session
+After=local-fs.target systemd-udev-trigger.service
+Conflicts=getty.target
+Before=getty.target
+
+[Service]
+Type=simple
+ExecStart=/opt/launch
+StandardInput=tty-force
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console
+
+[Install]
+WantedBy=multi-user.target

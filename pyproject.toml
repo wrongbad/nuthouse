@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "akern-sandbox"
+version = "0.1.0a1"
+requires-python = ">=3.11"
+description = "Offline, per-project Linux VM launcher for akern"
+
+[project.scripts]
+akbox = "akbox:main"
+akern-sandbox = "akbox:main"
+
+[tool.setuptools]
+py-modules = ["akbox"]

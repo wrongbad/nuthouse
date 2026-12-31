@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+trap 'systemctl poweroff --no-block' EXIT
+udevadm settle
+resize2fs /dev/vda
+chown dev /dev/vdb
+chmod 400 /dev/vdb
+runuser -u dev -- env -i HOME=/home/dev USER=dev TERM=xterm-256color PATH=/usr/local/bin:/usr/bin:/bin python3 /opt/start.py
