@@ -18,14 +18,18 @@ class Tests(unittest.TestCase):
         self.root = Path(temp.name)
         self.home = self.root / "home"
         self.home.mkdir()
+        self.config = self.root / "config"
+        self.env = dict(os.environ, AKBOX_HOME=str(self.home), XDG_CONFIG_HOME=str(self.config))
+        self.personal = self.config / "akbox/config.toml"
+        self.personal.parent.mkdir(parents=True)
 
     def plan(self, *args):
         return subprocess.run([sys.executable, CLI, "--plan", *args], cwd=self.root,
-                              env=dict(os.environ, AKBOX_HOME=str(self.home)),
+                              env=self.env,
                               capture_output=True, text=True)
 
     def test_override(self):
-        (self.root / ".akbox.toml").write_text("[vm]\ncpus=3\nmemory_mib=1024")
+        self.personal.write_text("[vm]\ncpus=3\nmemory_mib=1024")
         result = json.loads(self.plan("--cpus", "4", "echo", "a b").stdout)
         self.assertEqual(result["vm"], dict(cpus=4, memory_mib=1024, disk_gib=16))
         self.assertEqual(result["guest"], ["echo", "a b"])
@@ -33,7 +37,7 @@ class Tests(unittest.TestCase):
 
     def test_bad_settings(self):
         for value in ("cpus=true", "cpus=0", "disk_gib=-1", "mount='/'", "network=true"):
-            (self.root / ".akbox.toml").write_text("[vm]\n" + value)
+            self.personal.write_text("[vm]\n" + value)
             self.assertNotEqual(self.plan().returncode, 0)
 
     def test_backends(self):
@@ -91,7 +95,7 @@ class Tests(unittest.TestCase):
     def test_doctor_and_launch(self):
         def cli(*args):
             return subprocess.run([sys.executable, CLI, *args], cwd=self.root,
-                                  env=dict(os.environ, AKBOX_HOME=str(self.home), PATH=""),
+                                  env=dict(self.env, PATH=""),
                                   text=True, capture_output=True)
         doctor = cli("--doctor")
         launch = cli()
@@ -110,3 +114,34 @@ class Tests(unittest.TestCase):
         self.assertIn("sudo apt install qemu-system-arm", report)
         self.assertIn("ls -l /dev/kvm", report)
         self.assertNotIn("build.sh", report)
+
+    def test_checkout_cannot_choose_settings(self):
+        (self.root / ".akbox.toml").write_text('command=["untrusted"]\n[vm]\ncpus=15')
+        result = json.loads(self.plan().stdout)
+        self.assertEqual(result["guest"], ["bash", "-i"])
+        self.assertEqual(result["vm"]["cpus"], 2)
+
+    def test_personal_workspace(self):
+        def cli(*args):
+            return subprocess.check_output([sys.executable, CLI, *args], cwd=sub,
+                                           env=self.env, text=True).strip()
+        (self.root / ".git").mkdir()
+        sub = self.root / "src"
+        sub.mkdir()
+        self.assertEqual(Path(cli("--global", "--init-config")), self.personal)
+        self.personal.write_text('command=["akern"]\n[vm]\ncpus=3')
+        self.assertEqual(json.loads(self.plan().stdout)["guest"], ["akern"])
+        local = Path(cli("--init-config"))
+        self.assertEqual(local, Path(cli("--config-path")))
+        local.write_text('command=["omnigent","two words"]\n[vm]\nmemory_mib=1024')
+        cli("--init-config")
+        result = json.loads(self.plan().stdout)
+        self.assertEqual(result["guest"], ["omnigent", "two words"])
+        self.assertEqual(result["vm"]["cpus"], 3)
+        self.assertEqual(result["vm"]["memory_mib"], 1024)
+        self.assertEqual(json.loads(cli("--plan", "bash", "-i"))["guest"], ["bash", "-i"])
+
+    def test_invalid_command(self):
+        for value in ('[]', '[""]', '[42]', '"bash -i"'):
+            self.personal.write_text("command=" + value)
+            self.assertNotEqual(self.plan().returncode, 0)

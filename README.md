@@ -52,12 +52,39 @@ exit and run again to check persistence. Only loopback should exist. The
 guest requests poweroff on command exit. The launcher reports hypervisor
 status, which does not confirm guest command success.
 
-Optional .akbox.toml at the repository root
+## Personal workspace settings
+
+From anywhere in a checkout, create and edit your personal settings.
+
+    nano "$(akbox --init-config)"
+
+For defaults across all projects use `nano "$(akbox --global --init-config)"`.
+Both commands preserve existing files. Use `--config-path` instead of
+`--init-config` to locate a file without creating it.
+
+Example TOML (put command above the VM section)
+
+    command = ["omnigent"]
 
     [vm]
-    cpus = 2
     memory_mib = 1024
-    disk_gib = 16
+
+Run `akbox --plan` to check the effective command and resources without booting.
+Then `akbox` starts your command. Use `akbox bash -i` for a one-off shell.
+The command is an argument list executed as dev in the guest workspace.
+For multi-step startup use a guest script. Tools and their integration must
+already exist in the guest. This does not install Omnigent or connect providers.
+Do not put secrets in command arguments, which appear in plan output.
+
+User defaults live in ~/.config/akbox/config.toml, and each checkout gets
+~/.config/akbox/projects/<id>.toml using the same resolved path ID as its disk.
+XDG_CONFIG_HOME overrides ~/.config. CLI options take priority over checkout
+settings, then user defaults, then built-ins. VM fields merge individually.
+A command replaces the entire default argument list.
+
+Previous versions read .akbox.toml in the checkout. That file is now ignored.
+Manually copy any wanted [vm] values into your personal file, especially
+disk_gib for existing disks. Nothing is automatically migrated.
 
 CLI flags override the file. For a larger VM try --cpus 8 --memory-mib 20480
 --disk-gib 128 before the guest command. Review resource requests before boot.

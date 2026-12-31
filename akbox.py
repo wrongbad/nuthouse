@@ -21,27 +21,62 @@ def project(path):
     return next((p for p in (path, *path.parents) if (p / ".git").exists()), path)
 
 
-def settings(root, args):
-    config = root / ".akbox.toml"
-    data = {}
-    if config.is_symlink():
-        raise ValueError("refusing symlinked configuration")
-    if config.exists():
+def config_paths(key):
+    xdg = os.getenv("XDG_CONFIG_HOME")
+    directory = (Path(xdg) if xdg and Path(xdg).is_absolute()
+                 else Path.home() / ".config") / "akbox"
+    return directory / "config.toml", directory / "projects" / f"{key}.toml"
+
+
+def init_config(path, label):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        with path.open("x", encoding="utf-8") as stream:
+            stream.write(f"""# Personal akbox settings for {ascii(label)}
+# Uncomment individual overrides. Commands run inside the Linux guest.
+# command = ["bash", "-i"]
+
+[vm]
+# cpus = 2
+# memory_mib = 2048
+# disk_gib = 16
+""")
+    except FileExistsError:
+        pass
+
+
+def settings(paths, args):
+    vm = dict(cpus=2, memory_mib=2048, disk_gib=16)
+    argv = ["bash", "-i"]
+    for config in paths:
+        if config.is_symlink():
+            raise ValueError(f"{config}: refusing symlinked configuration")
+        if not config.exists():
+            continue
         if not config.is_file() or config.stat().st_size > 65536:
-            raise ValueError("invalid configuration file")
-        data = tomllib.loads(config.read_text())
-    vm = data.get("vm", {})
-    defaults = dict(cpus=2, memory_mib=2048, disk_gib=16)
-    if set(data) - {"vm"} or not isinstance(vm, dict) or set(vm) - defaults.keys():
-        raise ValueError("unknown configuration key")
+            raise ValueError(f"{config}: invalid configuration file")
+        try:
+            data = tomllib.loads(config.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise ValueError(f"{config}: {exc}") from exc
+        overrides = data.get("vm", {})
+        if (set(data) - {"vm", "command"} or not isinstance(overrides, dict)
+                or set(overrides) - vm.keys()):
+            raise ValueError(f"{config}: expected command and/or [vm] resource settings")
+        vm.update(overrides)
+        argv = data.get("command", argv)
+        if (not isinstance(argv, list) or not argv
+                or any(not isinstance(s, str) or "\0" in s for s in argv)
+                or not argv[0].strip()):
+            raise ValueError(f'{config}: command must be an argv list, e.g. ["bash", "-i"]')
     for key, (low, high) in dict(cpus=(1, 16), memory_mib=(512, 32768),
                                  disk_gib=(4, 512)).items():
         override = getattr(args, key)
-        n = vm.get(key, defaults[key]) if override is None else override
-        if type(n) is not int or not low <= n <= high:
+        if override is not None:
+            vm[key] = override
+        if type(vm[key]) is not int or not low <= vm[key] <= high:
             raise ValueError(f"{key} must be an integer in {low}..{high}")
-        defaults[key] = n
-    return defaults
+    return vm, args.argv or argv
 
 
 def command(system, arch, base, disk, seed, vm):
@@ -155,6 +190,10 @@ def run():
     parser.add_argument("--plan", action="store_true", help="print plan without booting")
     parser.add_argument("--doctor", action="store_true", help="check prerequisites and show setup commands")
     parser.add_argument("--json", action="store_true", help="machine-readable --doctor output")
+    config = parser.add_mutually_exclusive_group()
+    config.add_argument("--config-path", action="store_true", help="print personal config path")
+    config.add_argument("--init-config", action="store_true", help="create a personal template if absent and print its path")
+    parser.add_argument("--global", dest="use_global", action="store_true", help="target user defaults with --init-config or --config-path")
     for opt in ("cpus", "memory-mib", "disk-gib"):
         parser.add_argument("--" + opt, type=int)
     parser.add_argument("argv", nargs=argparse.REMAINDER)
@@ -162,14 +201,25 @@ def run():
     if args.json and not args.doctor:
         parser.error("--json requires --doctor")
     root = project(Path.cwd())
-    vm = settings(root, args)
+    key = hashlib.sha256(os.fsencode(root)).hexdigest()[:24]
+    paths = config_paths(key)
+    if args.init_config or args.config_path:
+        if args.plan or args.doctor or args.argv:
+            parser.error("config path commands cannot be combined with a launch or check")
+        target = paths[0 if args.use_global else 1]
+        if args.init_config:
+            init_config(target, "all projects" if args.use_global else str(root))
+        print(target)
+        return 0
+    if args.use_global:
+        parser.error("--global requires --init-config or --config-path")
+    vm, argv = settings(paths, args)
     home = Path(os.getenv("AKBOX_HOME", Path.home() / ".local/share/akbox")).resolve()
     base = home / "base"
-    state = home / "projects" / hashlib.sha256(os.fsencode(root)).hexdigest()[:24]
+    state = home / "projects" / key
     disk, seed = state / "disk.raw", state / "request.raw"
     system = platform.system()
     cmd = command(system, platform.machine(), base, disk, seed, vm)
-    argv = args.argv or ["bash", "-i"]
     missing = [str(base / f) for f in ("kernel", "initrd", "root.raw")
                if not (base / f).is_file()]
     if not shutil.which(cmd[0]):
