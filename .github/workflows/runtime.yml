@@ -1,0 +1,58 @@
+name: Frozen akern runtime
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/runtime.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: wrongbad/akern-python
+          ref: f399142a8dd5a27ec84559e827f8d29d91289521
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+      - run: |
+          export UV_PYTHON_INSTALL_DIR="$RUNNER_TEMP/python"
+          uv python install 3.14
+          python=$(uv python find --managed-python 3.14)
+          mkdir -p runtime/bin
+          cp -a "$(dirname "$(dirname "$python")")" runtime/python
+          uv export --frozen --no-dev --no-emit-project -o "$RUNNER_TEMP/requirements.txt"
+          uv pip install --python "$python" --target runtime/site --require-hashes -r "$RUNNER_TEMP/requirements.txt"
+          cp -r akern akern_proxy runtime/site/
+          for module in akern akern_proxy; do
+            printf '%s\n' '#!/bin/sh' 'root=$(dirname "$0")/..' "PYTHONPATH=\"\$root/site\" exec \"\$root/python/bin/python3.14\" -P -m $module \"\$@\"" > "runtime/bin/${module/_/-}"
+          done
+          chmod +x runtime/bin/*
+          runtime/bin/akern-proxy status
+          runtime/bin/akern --help
+          tar -C runtime -czf "runtime-$(dpkg --print-architecture).tar.gz" python site bin
+          sha256sum runtime-*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-${{ matrix.runner }}
+          path: runtime-*.tar.gz
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: |
+          sha256sum runtime-*.tar.gz
+          gh release create "runtime-$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Frozen akern runtime" runtime-*.tar.gz
+        env:
+          GH_TOKEN: ${{ github.token }}
