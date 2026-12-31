@@ -1,9 +1,8 @@
 # akern-sandbox
 
-Experimental offline Linux project VM launcher for macOS (vfkit) and Linux
-(QEMU/KVM). Python 3.11+, no runtime Python dependencies. The first milestone
-boots a shell. Provider VMs, inference transport and akern installation are
-still to come. Use disposable projects only.
+Experimental Linux project VM launcher for macOS (vfkit) and Linux
+(QEMU/KVM). Python 3.11+, no runtime Python dependencies. One shared proxy VM
+serves multiple project VMs. Use disposable projects until export is available.
 
 ## First run
 
@@ -11,9 +10,10 @@ On a Mac with Homebrew, run these commands from the launcher checkout.
 
     brew install vfkit
     uv tool install -e .
-    akbox bash -i
+    akbox proxy login chatgpt
+    akbox akern main
 
-On Linux, install the matching QEMU system package with access to /dev/kvm
+On Linux, install the matching QEMU system package with access to /dev/kvm and /dev/vhost-vsock
 instead of vfkit. Run `akbox --doctor` for platform-specific checks and
 `akbox --plan` to inspect the launch. Neither downloads anything or boots a VM.
 Add `--json` to doctor for scripts.
@@ -23,6 +23,43 @@ this repository's GitHub releases. No existing guest, SSH setup or Docker
 installation is needed. To download separately use `akbox --install-base`.
 This also works outside a Git checkout. The host needs internet for this step.
 The guest has no NIC.
+
+## Shared proxy
+
+Plain `akbox` opens a project shell with akern on PATH. The first project
+launch or login starts the shared proxy. Exiting the project leaves the proxy
+running until explicit stop or host shutdown. There is no idle timer.
+Use these host commands even outside a checkout.
+
+    akbox proxy start
+    akbox proxy login chatgpt
+    akbox proxy status
+    akbox proxy restart
+    akbox proxy stop
+
+Follow the device flow in your own browser. Keep the code private. Status
+checks stored credentials, not live subscription validity. ChatGPT is the
+only supported provider here. No Codex or Claude CLI is installed.
+A dead VM is recreated on the next project launch. After restart, relaunch
+already open projects to reconnect. Stopping interrupts active requests.
+If startup fails check ~/.local/share/akbox/proxy/daemon.log and, on macOS,
+proxy/console.log. For a plain guest without a proxy run `akbox --offline bash -i`.
+
+The runtime is a separate checksummed release with Python 3.14 and
+wrongbad/akern-python at f399142a8dd5a27ec84559e827f8d29d91289521. It is
+installed under the guest user's ~/.akbox on first use, including in existing
+project VMs. The normal project environment points AKERN_BASE_URL at guest
+loopback port 8377. Any process in the project can use your subscription
+and send data to the model. Use offline mode for untrusted projects.
+
+The provider starts with an empty workspace. Its 1 GiB VM and private
+8 GiB sparse disk are separate from project disks. OAuth credentials persist
+in plaintext inside that disk. Protect AKBOX_HOME and backups accordingly.
+Neither VM has a network card. The provider uses a host HTTPS CONNECT relay
+limited to auth.openai.com and chatgpt.com on port 443. This does not inspect
+encrypted payloads. On macOS vfkit maps selected virtio-vsock ports to private
+Unix sockets. On Linux native vsock may also expose other host vsock services.
+Review those services before using this on a shared Linux host.
 
 ## Image storage and trust
 
@@ -67,7 +104,8 @@ Both commands preserve existing files. Use `--config-path` instead of
 
 Example TOML (put command above the VM section)
 
-    command = ["omnigent"]
+    command = ["akern", "main"]
+    model = "chatgpt/gpt-5.5"
 
     [vm]
     memory_mib = 1024
@@ -76,7 +114,7 @@ Run `akbox --plan` to check the effective command and resources without booting.
 Then `akbox` starts your command. Use `akbox bash -i` for a one-off shell.
 The command is an argument list executed as dev in the guest workspace.
 For multi-step startup use a guest script. Tools and their integration must
-already exist in the guest. This does not install Omnigent or connect providers.
+already exist in the guest. Omnigent must be installed separately.
 Do not put secrets in command arguments, which appear in plan output.
 
 User defaults live in ~/.config/akbox/config.toml, and each checkout gets

@@ -18,10 +18,10 @@ import urllib.request
 
 import akbox_guest as transport
 
-REV = "45f3bc7ea5e201113b02aa1d1db6b4a51b5e292b"
+REV = "1a545368d8168290022607b420cf86c3062a1810"
 DIGEST = {
-    "amd64": "2edbfb924fd0aedfdbf63e0df56d5adaf7992ec3545c26d0619fe827dd568572",
-    "arm64": "86e40fbdb1f6a13918df3f125b4f950b15a187d7a8579b1ef28525dd1b0ac256",
+    "amd64": "1c341a13edc67129a37cc31c3943d2694fd22b3139871f40b20fe47f7f4a1e98",
+    "arm64": "8a8ff5ead37aaabe28c7c05bff82eb474417d4e2679d472e68d16524d79406f7",
 }
 
 
@@ -107,6 +107,7 @@ def project_devices(folder, state):
 
 def configure(folder, state, cmd):
     if platform.system() == "Darwin":
+        cmd[cmd.index("virtio-serial,stdio")] = f"virtio-serial,logFilePath={folder / 'console.log'}"
         for name, port in [("api", 8377), ("admin", 8380), ("egress", 8378)]:
             path = folder / (name + ".sock")
             path.unlink(missing_ok=True)
