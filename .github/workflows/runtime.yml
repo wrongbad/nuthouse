@@ -23,7 +23,7 @@ jobs:
       - run: |
           export UV_PYTHON_INSTALL_DIR="$RUNNER_TEMP/python"
           uv python install 3.14
-          python=$(uv python find --managed-python 3.14)
+          python=$(realpath "$(uv python find --managed-python 3.14)")
           mkdir -p runtime/bin
           cp -a "$(dirname "$(dirname "$python")")" runtime/python
           uv export --frozen --no-dev --no-emit-project -o "$RUNNER_TEMP/requirements.txt"
@@ -36,6 +36,9 @@ jobs:
           runtime/bin/akern-proxy status
           runtime/bin/akern --help
           tar -C runtime -czf "runtime-$(dpkg --print-architecture).tar.gz" python site bin
+          mkdir unpacked
+          python3 -m tarfile -e runtime-*.tar.gz unpacked --filter data
+          unpacked/bin/akern-proxy --help
           sha256sum runtime-*.tar.gz
       - uses: actions/upload-artifact@v4
         with:
