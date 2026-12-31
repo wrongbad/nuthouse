@@ -29,6 +29,7 @@ jobs:
           sudo ./guest/build.sh /tmp/base
           cd /tmp/base
           tar -cf - kernel initrd root.raw | gzip -1 > "$GITHUB_WORKSPACE/base-${{ matrix.arch }}.tar.gz"
+          du -h "$GITHUB_WORKSPACE/base-${{ matrix.arch }}.tar.gz"
           sha256sum "$GITHUB_WORKSPACE/base-${{ matrix.arch }}.tar.gz"
       - uses: actions/upload-artifact@v4
         with:
