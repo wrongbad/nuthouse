@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -111,14 +112,55 @@ def clone(src, dst, size, system):
         tmp.unlink(missing_ok=True)
 
 
+def setup_report(base, binary, arch, missing):
+    if not missing:
+        return f"akbox: found {binary} and the guest image in {base}. Boot not tested."
+    lines = ["akbox: VM setup incomplete. No VM started."]
+    if binary in missing:
+        if binary == "vfkit":
+            lines += ["", "Install vfkit on this Mac (requires Homebrew, https://brew.sh):",
+                      "  brew install vfkit"]
+        else:
+            package = "qemu-system-arm" if arch == "aarch64" else "qemu-system-x86"
+            lines += ["", f"Install {binary} (Debian/Ubuntu):",
+                      f"  sudo apt install {package}"]
+    if "/dev/kvm" in missing:
+        lines += ["", "KVM is unavailable. Check virtualization and device permissions:",
+                  "  ls -l /dev/kvm", "  id -nG",
+                  "If the device belongs to group kvm, join it and log in again:",
+                  '  sudo usermod -aG kvm "$USER"']
+    absent = [Path(p).name for p in missing if Path(p).parent == base]
+    if absent:
+        deb = "arm64" if arch in ("aarch64", "arm64") else "amd64"
+        lines += ["", f"Missing in {base}: {', '.join(absent)}",
+                  "The Python package does not include the Linux guest image.",
+                  f"On a disposable Debian 13 {deb} VM with SSH access, run:",
+                  "  sudo apt update",
+                  "  sudo apt install git debootstrap ca-certificates e2fsprogs systemd",
+                  "  git clone https://github.com/wrongbad/akern-sandbox.git",
+                  "  cd akern-sandbox",
+                  "  sudo ./guest/build.sh /tmp/akbox-base",
+                  "", "Back on this host, replace USER@BUILDER with the VM's SSH login:",
+                  f"  mkdir -p -m 700 {shlex.quote(str(base))}",
+                  f"  scp 'USER@BUILDER:/tmp/akbox-base/*' {shlex.quote(str(base))}/"]
+        if len(absent) < 3:
+            lines.insert(-2, "  WARNING: Back up existing base files before copying a matched set.")
+    lines += ["", "Verify setup, then start a shell from your Git checkout:",
+              "  akbox --doctor && akbox bash -i"]
+    return "\n".join(lines)
+
+
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", action="store_true", help="print plan without booting")
-    parser.add_argument("--doctor", action="store_true")
+    parser.add_argument("--doctor", action="store_true", help="check prerequisites and show setup commands")
+    parser.add_argument("--json", action="store_true", help="machine-readable --doctor output")
     for opt in ("cpus", "memory-mib", "disk-gib"):
         parser.add_argument("--" + opt, type=int)
     parser.add_argument("argv", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.json and not args.doctor:
+        parser.error("--json requires --doctor")
     root = project(Path.cwd())
     vm = settings(root, args)
     home = Path(os.getenv("AKBOX_HOME", Path.home() / ".local/share/akbox")).resolve()
@@ -134,12 +176,14 @@ def run():
         missing.append(cmd[0])
     if system == "Linux" and not os.access("/dev/kvm", os.R_OK | os.W_OK):
         missing.append("/dev/kvm")
-    if args.plan or args.doctor:
+    if args.plan or args.json:
         print(json.dumps(dict(root=str(root), vm=vm, launch=cmd, guest=argv,
                               missing=missing, existing=disk.exists()), indent=2))
         return int(args.doctor and bool(missing))
-    if missing:
-        raise ValueError("missing " + ", ".join(missing))
+    if args.doctor or missing:
+        print(setup_report(base, cmd[0], platform.machine(), missing),
+              file=sys.stdout if args.doctor else sys.stderr)
+        return int(bool(missing))
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / "lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

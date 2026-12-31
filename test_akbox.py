@@ -77,3 +77,36 @@ class Tests(unittest.TestCase):
             self.assertEqual((workspace / "sample").read_text(),
                              "committed" if first else "edited")
             (workspace / "sample").write_text("edited")
+
+    def test_mac_setup(self):
+        base = self.home / "base path"
+        missing = [str(base / f) for f in ("kernel", "initrd", "root.raw")]
+        report = akbox.setup_report(base, "vfkit", "arm64", missing + ["vfkit"])
+        self.assertIn("brew install vfkit", report)
+        self.assertIn("Debian 13 arm64", report)
+        self.assertIn("sudo ./guest/build.sh", report)
+        self.assertIn(f"'{base}'/", report)
+        self.assertNotIn("brew install", akbox.setup_report(base, "vfkit", "arm64", missing))
+
+    def test_doctor_and_launch(self):
+        def cli(*args):
+            return subprocess.run([sys.executable, CLI, *args], cwd=self.root,
+                                  env=dict(os.environ, AKBOX_HOME=str(self.home), PATH=""),
+                                  text=True, capture_output=True)
+        doctor = cli("--doctor")
+        launch = cli()
+        self.assertEqual(doctor.returncode, 1)
+        self.assertEqual(launch.returncode, 1)
+        self.assertEqual(doctor.stdout, launch.stderr)
+        self.assertIn("akbox --doctor && akbox bash -i", launch.stderr)
+        machine = cli("--doctor", "--json")
+        self.assertEqual(machine.returncode, 1)
+        self.assertTrue(json.loads(machine.stdout)["missing"])
+        self.assertFalse(list(self.home.iterdir()))
+
+    def test_linux_setup(self):
+        report = akbox.setup_report(self.home, "qemu-system-aarch64", "aarch64",
+                                    ["qemu-system-aarch64", "/dev/kvm"])
+        self.assertIn("sudo apt install qemu-system-arm", report)
+        self.assertIn("ls -l /dev/kvm", report)
+        self.assertNotIn("build.sh", report)

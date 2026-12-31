@@ -14,8 +14,14 @@ From this checkout, install in a virtual environment or use uv.
     akbox --plan
     akbox --doctor
 
-Both commands print JSON without creating a VM. Doctor exits nonzero for missing
-dependencies. The longer entry point is akern-sandbox. To test the host code
+Both checks leave the VM stopped. The doctor prints platform-specific setup
+commands and exits nonzero for missing dependencies. Use `akbox --doctor --json`
+for scripts or `akbox --plan` for the launch arguments.
+
+On macOS run `brew install vfkit`. The guest image is a separate prerequisite.
+The doctor shows how to build it on a disposable Debian VM with the same CPU
+architecture and copy it back via SSH. Never run the builder on macOS.
+The longer entry point is akern-sandbox. To test the host code
 without installing anything, run python3 -m unittest -v.
 
 ## Prepare a base
