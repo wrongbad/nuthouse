@@ -1,0 +1,52 @@
+name: Offline boot
+on:
+  push:
+    branches: [main]
+    paths: ['akbox.py', '.github/workflows/boot.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  boot:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest
+      - run: |
+          sudo apt-get update -qq
+          pkg=qemu-system-x86
+          if [ "$(uname -m)" = aarch64 ]; then pkg=qemu-system-arm; fi
+          sudo apt-get install --no-install-recommends -y "$pkg"
+      - run: python3 akbox.py --install-base
+      - name: Exercise the guest with software CPU emulation
+        run: |
+          python3 - <<'PY'
+          import platform, subprocess, tempfile
+          from pathlib import Path
+          import akbox
+          base = Path.home() / ".local/share/akbox/base"
+          with tempfile.TemporaryDirectory() as tmp:
+              disk, seed = Path(tmp)/"disk.raw", Path(tmp)/"request.raw"
+              akbox.clone(base/"root.raw", disk, 5 << 30, "Linux")
+              cmd = akbox.command("Linux", platform.machine(), base, disk, seed, dict(cpus=2, memory_mib=1024))
+              cmd[cmd.index("kvm")] = "tcg"
+              cmd[cmd.index("host")] = "max"
+              for first in (True, False):
+                  check = "test -f akbox.py && touch saved" if first else "test -f saved"
+                  akbox.make_seed(seed, Path.cwd(), ["sh","-c",check+" && free -m && df -h / && echo AKBOX_BOOT_OK"], first)
+                  with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+                      for line in proc.stdout:
+                          print(line.decode(errors="replace"), end="", flush=True)
+                          if b"AKBOX_BOOT_OK" in line:
+                              break
+                      else:
+                          raise RuntimeError("guest command did not complete")
+                      assert proc.wait(timeout=120) == 0
+          PY

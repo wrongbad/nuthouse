@@ -1,3 +1,7 @@
+import io
+import hashlib
+import tarfile
+from unittest.mock import patch
 import json
 import os
 from pathlib import Path
@@ -87,9 +91,8 @@ class Tests(unittest.TestCase):
         missing = [str(base / f) for f in ("kernel", "initrd", "root.raw")]
         report = akbox.setup_report(base, "vfkit", "arm64", missing + ["vfkit"])
         self.assertIn("brew install vfkit", report)
-        self.assertIn("Debian 13 arm64", report)
-        self.assertIn("sudo ./guest/build.sh", report)
-        self.assertIn(f"'{base}'/", report)
+        self.assertIn("akbox --install-base", report)
+        self.assertNotIn("BUILDER", report)
         self.assertNotIn("brew install", akbox.setup_report(base, "vfkit", "arm64", missing))
 
     def test_doctor_and_launch(self):
@@ -145,3 +148,67 @@ class Tests(unittest.TestCase):
         for value in ('[]', '[""]', '[42]', '"bash -i"'):
             self.personal.write_text("command=" + value)
             self.assertNotEqual(self.plan().returncode, 0)
+
+    def image(self, names=akbox.BASE_FILES):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for name in names:
+                member = tarfile.TarInfo(name)
+                member.size = 4
+                tar.addfile(member, io.BytesIO(b"data"))
+        return buf.getvalue()
+
+    def test_install_once(self):
+        data = self.image()
+        base = self.home / "base"
+        with patch.dict(akbox.BASE_DIGEST, arm64=hashlib.sha256(data).hexdigest()), \
+                patch("urllib.request.urlopen", return_value=io.BytesIO(data)) as fetch:
+            akbox.install_base(base, "arm64")
+            akbox.install_base(base, "arm64")
+            self.assertEqual(fetch.call_count, 1)
+            self.assertIn("base-arm64.tar.gz", fetch.call_args.args[0])
+        for name in akbox.BASE_FILES:
+            self.assertEqual((base / name).read_bytes(), b"data")
+            self.assertEqual((base / name).stat().st_mode & 0o777, 0o444)
+
+    def test_invalid_images_leave_no_base(self):
+        base = self.home / "base"
+        with patch("urllib.request.urlopen", return_value=io.BytesIO(b"corrupt")):
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                akbox.install_base(base, "amd64")
+        for names in (["kernel"], ["../escape"], ["initrd", "initrd"]):
+            data = self.image(names)
+            with patch.dict(akbox.BASE_DIGEST, amd64=hashlib.sha256(data).hexdigest()), \
+                    patch("urllib.request.urlopen", return_value=io.BytesIO(data)):
+                with self.assertRaises(ValueError):
+                    akbox.install_base(base, "amd64")
+            self.assertFalse(base.exists())
+
+    def test_preserve_partial_base(self):
+        base = self.home / "base"
+        base.mkdir()
+        (base / "kernel").write_text("mine")
+        with self.assertRaisesRegex(ValueError, "partial"):
+            akbox.install_base(base, "amd64")
+        self.assertEqual((base / "kernel").read_text(), "mine")
+
+    def test_rosetta(self):
+        with patch("platform.system", return_value="Darwin"), \
+                patch("platform.machine", return_value="x86_64"), \
+                patch("subprocess.run") as probe:
+            probe.return_value.stdout = "1\n"
+            self.assertEqual(akbox.architecture(), "arm64")
+            probe.return_value.stdout = "0\n"
+            self.assertEqual(akbox.architecture(), "amd64")
+
+    def test_first_launch_installs_without_guest(self):
+        with patch.dict(os.environ, self.env), patch.object(sys, "argv", ["akbox"]), \
+                patch("platform.system", return_value="Darwin"), \
+                patch("platform.machine", return_value="arm64"), \
+                patch("shutil.which", return_value="/opt/homebrew/bin/vfkit"), \
+                patch("akbox.install_base") as install, patch("akbox.make_seed"), \
+                patch("akbox.clone"), patch("subprocess.run") as launch:
+            launch.return_value.returncode = 0
+            self.assertEqual(akbox.run(), 0)
+            install.assert_called_once_with(self.home.resolve() / "base", "arm64")
+            self.assertEqual(launch.call_args.args[0][0], "vfkit")

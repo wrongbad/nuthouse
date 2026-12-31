@@ -7,7 +7,8 @@ import json
 import os
 from pathlib import Path
 import platform
-import shlex
+import urllib.request
+import http.client
 import shutil
 import subprocess
 import sys
@@ -147,6 +148,80 @@ def clone(src, dst, size, system):
         tmp.unlink(missing_ok=True)
 
 
+BASE_REV = "4eb869fa4580b8ce89c970b5d87cdc1369714e9a"
+BASE_DIGEST = {"arm64": "dc9e549a670ca6ff07a2322e06ffc32816c2b53af2b9434673bfe1e15069634b", "amd64": "d852141527371e99a07e263d618da6711cffd7a85200578604f57e5932ac901c"}
+BASE_FILES = ("kernel", "initrd", "root.raw")
+
+
+def architecture():
+    machine = platform.machine()
+    if platform.system() == "Darwin" and machine == "x86_64":
+        # A Python running under Rosetta reports x86_64 even on Apple Silicon.
+        probe = subprocess.run(["/usr/sbin/sysctl", "-in", "hw.optional.arm64"],
+                               capture_output=True, text=True)
+        if probe.stdout.strip() == "1":
+            machine = "arm64"
+    if machine in ("arm64", "aarch64"):
+        return "arm64"
+    if machine in ("x86_64", "amd64"):
+        return "amd64"
+    raise ValueError(f"unsupported architecture: {machine}")
+
+
+def unpack_image(archive, target):
+    limits = {"kernel": 128 << 20, "initrd": 512 << 20, "root.raw": 4 << 30}
+    with tarfile.open(fileobj=archive, mode="r|gz") as tar:
+        for member in tar:
+            limit = limits.pop(member.name, 0)
+            if not member.isfile() or not 0 < member.size <= limit:
+                raise ValueError("invalid guest image entry")
+            path = target / member.name
+            with path.open("xb") as out:
+                src = tar.extractfile(member)
+                while block := src.read(1024 * 1024):
+                    if block.count(0) == len(block):
+                        out.seek(len(block), 1)
+                    else:
+                        out.write(block)
+                out.truncate()
+            path.chmod(0o444)
+    if limits:
+        raise ValueError("incomplete guest image archive")
+
+
+def install_base(base, arch):
+    base.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (base.parent / "install.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if base.is_symlink():
+            raise ValueError(f"refusing to install through symlink: {base}")
+        if base.exists() and any(base.iterdir()):
+            if all((base / f).is_file() for f in BASE_FILES):
+                return
+            raise ValueError(f"refusing to overwrite partial base at {base}. "
+                             "Move it aside and retry akbox --install-base.")
+        url = ("https://github.com/wrongbad/akern-sandbox/releases/download/"
+               f"base-{BASE_REV}/base-{arch}.tar.gz")
+        print(f"Downloading Debian 13 {arch} guest image (first use)...", file=sys.stderr)
+        digest = hashlib.sha256()
+        with tempfile.TemporaryDirectory(dir=base.parent) as tmp:
+            stage = Path(tmp) / "base"
+            stage.mkdir()
+            with tempfile.TemporaryFile(dir=tmp) as archive:
+                with urllib.request.urlopen(url, timeout=90) as response:
+                    while chunk := response.read(1024 * 1024):
+                        if archive.tell() + len(chunk) > (2 << 30):
+                            raise ValueError("image download exceeds 2 GiB")
+                        digest.update(chunk)
+                        archive.write(chunk)
+                if digest.hexdigest() != BASE_DIGEST[arch]:
+                    raise ValueError("guest image checksum mismatch; nothing installed")
+                archive.seek(0)
+                print("Verified SHA-256. Preparing sparse disk...", file=sys.stderr)
+                unpack_image(archive, stage)
+            stage.replace(base)
+
+
 def setup_report(base, binary, arch, missing):
     if not missing:
         return f"akbox: found {binary} and the guest image in {base}. Boot not tested."
@@ -166,20 +241,10 @@ def setup_report(base, binary, arch, missing):
                   '  sudo usermod -aG kvm "$USER"']
     absent = [Path(p).name for p in missing if Path(p).parent == base]
     if absent:
-        deb = "arm64" if arch in ("aarch64", "arm64") else "amd64"
         lines += ["", f"Missing in {base}: {', '.join(absent)}",
-                  "The Python package does not include the Linux guest image.",
-                  f"On a disposable Debian 13 {deb} VM with SSH access, run:",
-                  "  sudo apt update",
-                  "  sudo apt install git debootstrap ca-certificates e2fsprogs systemd",
-                  "  git clone https://github.com/wrongbad/akern-sandbox.git",
-                  "  cd akern-sandbox",
-                  "  sudo ./guest/build.sh /tmp/akbox-base",
-                  "", "Back on this host, replace USER@BUILDER with the VM's SSH login:",
-                  f"  mkdir -p -m 700 {shlex.quote(str(base))}",
-                  f"  scp 'USER@BUILDER:/tmp/akbox-base/*' {shlex.quote(str(base))}/"]
-        if len(absent) < 3:
-            lines.insert(-2, "  WARNING: Back up existing base files before copying a matched set.")
+                  "Install the Debian 13 guest image directly on this host:",
+                  "  akbox --install-base",
+                  "Or run akbox normally to download it on first use."]
     lines += ["", "Verify setup, then start a shell from your Git checkout:",
               "  akbox --doctor && akbox bash -i"]
     return "\n".join(lines)
@@ -190,6 +255,8 @@ def run():
     parser.add_argument("--plan", action="store_true", help="print plan without booting")
     parser.add_argument("--doctor", action="store_true", help="check prerequisites and show setup commands")
     parser.add_argument("--json", action="store_true", help="machine-readable --doctor output")
+    parser.add_argument("--install-base", action="store_true",
+                        help="download and verify the guest image without booting")
     config = parser.add_mutually_exclusive_group()
     config.add_argument("--config-path", action="store_true", help="print personal config path")
     config.add_argument("--init-config", action="store_true", help="create a personal template if absent and print its path")
@@ -200,6 +267,14 @@ def run():
     args = parser.parse_args()
     if args.json and not args.doctor:
         parser.error("--json requires --doctor")
+    home = Path(os.getenv("AKBOX_HOME", Path.home() / ".local/share/akbox")).resolve()
+    base = home / "base"
+    if args.install_base:
+        if args.plan or args.doctor or args.config_path or args.init_config or args.argv:
+            parser.error("run --install-base separately")
+        install_base(base, architecture())
+        print(f"Guest image ready at {base}")
+        return 0
     root = project(Path.cwd())
     key = hashlib.sha256(os.fsencode(root)).hexdigest()[:24]
     paths = config_paths(key)
@@ -214,13 +289,11 @@ def run():
     if args.use_global:
         parser.error("--global requires --init-config or --config-path")
     vm, argv = settings(paths, args)
-    home = Path(os.getenv("AKBOX_HOME", Path.home() / ".local/share/akbox")).resolve()
-    base = home / "base"
     state = home / "projects" / key
     disk, seed = state / "disk.raw", state / "request.raw"
     system = platform.system()
     cmd = command(system, platform.machine(), base, disk, seed, vm)
-    missing = [str(base / f) for f in ("kernel", "initrd", "root.raw")
+    missing = [str(base / f) for f in BASE_FILES
                if not (base / f).is_file()]
     if not shutil.which(cmd[0]):
         missing.append(cmd[0])
@@ -230,6 +303,9 @@ def run():
         print(json.dumps(dict(root=str(root), vm=vm, launch=cmd, guest=argv,
                               missing=missing, existing=disk.exists()), indent=2))
         return int(args.doctor and bool(missing))
+    if not args.doctor and missing and all(Path(p).parent == base for p in missing):
+        install_base(base, architecture())
+        missing.clear()
     if args.doctor or missing:
         print(setup_report(base, cmd[0], platform.machine(), missing),
               file=sys.stdout if args.doctor else sys.stderr)
@@ -256,7 +332,7 @@ def main():
     os.umask(0o077)
     try:
         return run()
-    except (OSError, ValueError, subprocess.CalledProcessError) as e:
+    except (OSError, ValueError, EOFError, tarfile.TarError, http.client.HTTPException, subprocess.CalledProcessError) as e:
         print(f"akbox: {e}", file=sys.stderr)
         return 1
 

@@ -1,44 +1,47 @@
 # akern-sandbox
 
 Experimental offline Linux project VM launcher for macOS (vfkit) and Linux
-(QEMU/KVM). Python 3.11+, no runtime Python dependencies. This first milestone
-boots a shell by design. Provider VMs, inference transport, automated image
-distribution and akern installation are still to come. No hardware boot has
-been verified yet. Use disposable projects only.
+(QEMU/KVM). Python 3.11+, no runtime Python dependencies. The first milestone
+boots a shell. Provider VMs, inference transport and akern installation are
+still to come. Use disposable projects only.
 
-## Inspect before running
+## First run
 
-From this checkout, install in a virtual environment or use uv.
+On a Mac with Homebrew, run these commands from the launcher checkout.
 
-    uv tool install .
-    akbox --plan
-    akbox --doctor
+    brew install vfkit
+    uv tool install -e .
+    akbox bash -i
 
-Both checks leave the VM stopped. The doctor prints platform-specific setup
-commands and exits nonzero for missing dependencies. Use `akbox --doctor --json`
-for scripts or `akbox --plan` for the launch arguments.
+On Linux, install the matching QEMU system package with access to /dev/kvm
+instead of vfkit. Run `akbox --doctor` for platform-specific checks and
+`akbox --plan` to inspect the launch. Neither downloads anything or boots a VM.
+Add `--json` to doctor for scripts.
 
-On macOS run `brew install vfkit`. The guest image is a separate prerequisite.
-The doctor shows how to build it on a disposable Debian VM with the same CPU
-architecture and copy it back via SSH. Never run the builder on macOS.
-The longer entry point is akern-sandbox. To test the host code
-without installing anything, run python3 -m unittest -v.
+The first launch downloads a pinned ~284 MiB Debian 13 minbase image for your CPU from
+this repository's GitHub releases. No existing guest, SSH setup or Docker
+installation is needed. To download separately use `akbox --install-base`.
+This also works outside a Git checkout. The host needs internet for this step.
+The guest has no NIC.
 
-## Prepare a base
+## Image storage and trust
 
-On a disposable, native-architecture Debian 13 VM with debootstrap,
-ca-certificates, e2fsprogs and systemd installed, review guest/build.sh and run
-the following from this checkout. The builder needs root and Debian mirror access.
+The launcher checks the compressed file against the SHA-256 in akbox.py
+before unpacking three regular files into a staging directory. It installs
+them together under ~/.local/share/akbox/base. Existing bases are reused
+without checking for upgrades. A partial install requires manual inspection.
+Use AKBOX_HOME to select a different private data directory outside your repo.
 
-    sudo guest/build.sh /tmp/akbox-base
-
-Copy kernel, initrd and root.raw from that new directory to
-~/.local/share/akbox/base/ on the host. Use a private directory outside the
-repository. AKBOX_HOME overrides the parent of base. Keep the base unchanged
-while using derived disks. Use a native uncompressed ARM64 kernel on Apple
-Silicon. Install vfkit on macOS or the matching qemu-system binary on Linux
-with access to /dev/kvm. Use the same APFS volume for base and projects on Mac.
+The base disk has a 4 GiB logical size. Zero-filled chunks are stored as
+holes. Keep base and project disks on the same APFS volume on macOS.
 Linux uses GNU cp with reflink when supported and sparse copy otherwise.
+Clones grow on first boot. Each project's disk contains both OS and workspace.
+
+For maintainers, .github/workflows/base.yml builds native images with
+guest/build.sh on disposable GitHub runners. A new build is opt-in until
+a maintainer reviews its hashes and changes BASE_REV and BASE_DIGEST.
+Run `python3 -m unittest -v` for host tests. The boot workflow uses QEMU
+software emulation to check both guest architectures and persistence.
 
 ## First session
 
