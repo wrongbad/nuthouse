@@ -202,7 +202,7 @@ class Tests(unittest.TestCase):
             self.assertEqual(akbox.architecture(), "amd64")
 
     def test_first_launch_installs_without_guest(self):
-        with patch.dict(os.environ, self.env), patch.object(sys, "argv", ["akbox"]), \
+        with patch.dict(os.environ, self.env), patch.object(sys, "argv", ["akbox", "--offline"]), \
                 patch("platform.system", return_value="Darwin"), \
                 patch("platform.machine", return_value="arm64"), \
                 patch("shutil.which", return_value="/opt/homebrew/bin/vfkit"), \

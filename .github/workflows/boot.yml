@@ -2,7 +2,7 @@ name: Offline boot
 on:
   push:
     branches: [main]
-    paths: ['akbox.py', '.github/workflows/boot.yml']
+    paths: ['akbox*.py', '.github/workflows/boot.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,7 +30,7 @@ jobs:
           python3 - <<'PY'
           import platform, subprocess, tempfile
           from pathlib import Path
-          import akbox
+          import akbox, akbox_proxy as proxy
           base = Path.home() / ".local/share/akbox/base"
           with tempfile.TemporaryDirectory() as tmp:
               disk, seed = Path(tmp)/"disk.raw", Path(tmp)/"request.raw"
@@ -38,9 +38,12 @@ jobs:
               cmd = akbox.command("Linux", platform.machine(), base, disk, seed, dict(cpus=2, memory_mib=1024))
               cmd[cmd.index("kvm")] = "tcg"
               cmd[cmd.index("host")] = "max"
+              runtime = proxy.runtime(base.parent, akbox.architecture())
               for first in (True, False):
                   check = "test -f akbox.py && touch saved" if first else "test -f saved"
-                  akbox.make_seed(seed, Path.cwd(), ["sh","-c",check+" && free -m && df -h / && echo AKBOX_BOOT_OK"], first)
+                  check += " && akern --help && akern-proxy --help && echo AKBOX_BOOT_OK"
+                  proxy.seed(seed, runtime, dict(role="project", argv=["sh","-c",check],
+                             port=8377, prefix="", model="chatgpt/test"), Path.cwd(), first)
                   with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
                       for line in proc.stdout:
                           print(line.decode(errors="replace"), end="", flush=True)
@@ -50,3 +53,23 @@ jobs:
                           raise RuntimeError("guest command did not complete")
                       assert proc.wait(timeout=120) == 0
           PY
+      - name: Exercise provider lifecycle on a KVM runner
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          sudo modprobe vhost_vsock || true
+          if [[ ! -e /dev/vhost-vsock || ! -e /dev/kvm ]]; then
+            echo "::warning::No KVM or vhost-vsock on this runner"
+            exit 0
+          fi
+          sudo chown "$USER" /dev/kvm /dev/vhost-vsock
+          trap 'cat ~/.local/share/akbox/proxy/daemon.log || true' EXIT
+          python3 akbox.py proxy start
+          python3 akbox.py proxy start
+          python3 akbox.py bash -c 'python3 -c "import urllib.request,urllib.error
+          try:
+              urllib.request.urlopen(\"http://127.0.0.1:8377/v1/responses\")
+          except urllib.error.HTTPError as e:
+              assert e.code == 405
+              print(\"PROXY_CONNECTED\")"' | tee /tmp/output
+          grep -q PROXY_CONNECTED /tmp/output
+          python3 akbox.py proxy stop

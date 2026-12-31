@@ -1,4 +1,5 @@
 """Host launcher. Project content is data, never a host command."""
+import akbox_proxy as proxy
 import argparse
 import fcntl
 import hashlib
@@ -36,6 +37,7 @@ def init_config(path, label):
             stream.write(f"""# Personal akbox settings for {ascii(label)}
 # Uncomment individual overrides. Commands run inside the Linux guest.
 # command = ["bash", "-i"]
+# model = "chatgpt/gpt-5.5"
 
 [vm]
 # cpus = 2
@@ -49,6 +51,7 @@ def init_config(path, label):
 def settings(paths, args):
     vm = dict(cpus=2, memory_mib=2048, disk_gib=16)
     argv = ["bash", "-i"]
+    model = "chatgpt/gpt-5.5"
     for config in paths:
         if config.is_symlink():
             raise ValueError(f"{config}: refusing symlinked configuration")
@@ -61,9 +64,12 @@ def settings(paths, args):
         except ValueError as exc:
             raise ValueError(f"{config}: {exc}") from exc
         overrides = data.get("vm", {})
-        if (set(data) - {"vm", "command"} or not isinstance(overrides, dict)
+        if (set(data) - {"vm", "command", "model"} or not isinstance(overrides, dict)
                 or set(overrides) - vm.keys()):
             raise ValueError(f"{config}: expected command and/or [vm] resource settings")
+        model = data.get("model", model)
+        if not isinstance(model, str) or not model.startswith("chatgpt/") or "\0" in model:
+            raise ValueError(f"{config}: expected model = 'chatgpt/MODEL'")
         vm.update(overrides)
         argv = data.get("command", argv)
         if (not isinstance(argv, list) or not argv
@@ -77,7 +83,7 @@ def settings(paths, args):
             vm[key] = override
         if type(vm[key]) is not int or not low <= vm[key] <= high:
             raise ValueError(f"{key} must be an integer in {low}..{high}")
-    return vm, args.argv or argv
+    return vm, args.argv or argv, model
 
 
 def command(system, arch, base, disk, seed, vm):
@@ -252,6 +258,8 @@ def setup_report(base, binary, arch, missing):
 
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.epilog = "akbox proxy {start,stop,restart,status,login chatgpt}"
+    parser.add_argument("--offline", action="store_true", help="plain VM without proxy or runtime injection")
     parser.add_argument("--plan", action="store_true", help="print plan without booting")
     parser.add_argument("--doctor", action="store_true", help="check prerequisites and show setup commands")
     parser.add_argument("--json", action="store_true", help="machine-readable --doctor output")
@@ -275,6 +283,14 @@ def run():
         install_base(base, architecture())
         print(f"Guest image ready at {base}")
         return 0
+    if args.argv[:1] == ["proxy"]:
+        action = args.argv[1:]
+        if args.plan or args.doctor or args.offline or args.config_path or args.init_config:
+            parser.error("run proxy management separately")
+        if action != ["login", "chatgpt"] and (len(action) != 1 or action[0] not in ("start", "stop", "restart", "status")):
+            parser.error(parser.epilog)
+        proxy.manage(home, action[0])
+        return 0
     root = project(Path.cwd())
     key = hashlib.sha256(os.fsencode(root)).hexdigest()[:24]
     paths = config_paths(key)
@@ -288,7 +304,7 @@ def run():
         return 0
     if args.use_global:
         parser.error("--global requires --init-config or --config-path")
-    vm, argv = settings(paths, args)
+    vm, argv, model = settings(paths, args)
     state = home / "projects" / key
     disk, seed = state / "disk.raw", state / "request.raw"
     system = platform.system()
@@ -301,6 +317,7 @@ def run():
         missing.append("/dev/kvm")
     if args.plan or args.json:
         print(json.dumps(dict(root=str(root), vm=vm, launch=cmd, guest=argv,
+                              proxy=not args.offline, model=None if args.offline else model,
                               missing=missing, existing=disk.exists()), indent=2))
         return int(args.doctor and bool(missing))
     if not args.doctor and missing and all(Path(p).parent == base for p in missing):
@@ -317,7 +334,15 @@ def run():
         if disk.exists() and disk.stat().st_size != size:
             raise ValueError("existing disk size differs; resize is not implemented")
         try:
-            make_seed(seed, root, argv, not (state / "initialized").exists())
+            fresh = not (state / "initialized").exists()
+            if args.offline:
+                make_seed(seed, root, argv, fresh)
+            else:
+                provider = proxy.manage(home, "ensure")
+                devices, options = proxy.project_devices(home / "proxy", provider)
+                cmd += devices
+                proxy.seed(seed, proxy.runtime(home, architecture()),
+                           dict(role="project", argv=argv, model=model, **options), root, fresh)
             if not disk.exists():
                 clone(base / "root.raw", disk, size, system)
             result = subprocess.run(cmd, pass_fds=(lock.fileno(),))
