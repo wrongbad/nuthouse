@@ -153,3 +153,5 @@ Disk capacity is fixed on first launch. CPU and memory can change on restart.
 3. Ship verified base artifacts and offline akern installation.
 4. Connect disposable per-provider VMs through an inference-only channel
    with external egress enforcement and explicit version upgrades.
+
+All GitHub Actions workflows are manual. Use the Actions tab to run a build or boot test when needed. Ordinary pushes do not trigger jobs.

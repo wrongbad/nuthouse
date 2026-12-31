@@ -1,8 +1,5 @@
 name: Offline boot
 on:
-  push:
-    branches: [main]
-    paths: ['akbox*.py', '.github/workflows/boot.yml']
   workflow_dispatch:
 permissions:
   contents: read

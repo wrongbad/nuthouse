@@ -1,8 +1,5 @@
 name: Frozen akern runtime
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/runtime.yml']
   workflow_dispatch:
 permissions:
   contents: read

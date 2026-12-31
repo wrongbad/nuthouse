@@ -1,8 +1,5 @@
 name: Debian guest images
 on:
-  push:
-    branches: [main]
-    paths: ['guest/**', '.github/workflows/base.yml']
   workflow_dispatch:
 permissions:
   contents: read
