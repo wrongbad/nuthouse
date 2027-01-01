@@ -10,7 +10,7 @@ On a Mac with Homebrew, run these commands from the launcher checkout.
 
     brew install vfkit
     uv tool install -e .
-    nuthouse proxy login chatgpt
+    nuthouse proxy login chatgpt    # or: nuthouse proxy login claude
     nuthouse akern main
 
 On Linux, install the matching QEMU system package with access to /dev/kvm and /dev/vhost-vsock
@@ -54,13 +54,23 @@ Use these host commands even outside a checkout.
 
     nuthouse proxy start
     nuthouse proxy login chatgpt
+    nuthouse proxy login claude
     nuthouse proxy status
     nuthouse proxy restart
     nuthouse proxy stop
 
-Follow the device flow in your own browser. Keep the code private. Status
-checks stored credentials, not live subscription validity. ChatGPT is the
-only supported provider here. No Codex or Claude CLI is installed.
+Follow the sign-in in your own browser and keep the codes private. ChatGPT
+shows a code to enter on its page. Claude's page shows a code to paste back into
+the terminal. Status checks stored credentials, not live subscription validity.
+ChatGPT and Claude accounts are supported here, not API keys.
+
+Claude needs a claude/ model, such as `model = "claude/opus"` in your settings.
+The default is a ChatGPT model. Requests run in Anthropic's own Claude CLI, pinned
+to version 2.1.352. The first proxy start downloads it, about 160 MB, from the npm
+registry. It is installed in the proxy VM only. Run `nuthouse proxy restart` after
+switching Claude accounts, or after signing in if a claude/ request failed first.
+
+After updating nuthouse, restart a running proxy with `nuthouse proxy restart`.
 A dead VM is recreated on the next project launch. After restart, relaunch
 already open projects to reconnect. Stopping interrupts active requests.
 If startup fails check ~/.local/share/nuthouse/proxy/daemon.log and, on macOS,
@@ -73,11 +83,12 @@ project VMs. The normal project environment points AKERN_BASE_URL at guest
 loopback port 8377. Any process in the project can use your subscription
 and send data to the model. Use offline mode for untrusted projects.
 
-The provider starts with an empty workspace. Its 1 GiB VM and private
+The provider starts with an empty workspace. Its 2 GiB VM and private
 8 GiB sparse disk are separate from project disks. OAuth credentials persist
 in plaintext inside that disk. Protect NUTHOUSE_HOME and backups accordingly.
 Neither VM has a network card. The provider uses a host HTTPS CONNECT relay
-limited to auth.openai.com and chatgpt.com on port 443. This does not inspect
+limited to auth.openai.com, chatgpt.com, api.anthropic.com, claude.ai and
+platform.claude.com on port 443. This does not inspect
 encrypted payloads. On macOS vfkit maps selected virtio-vsock ports to private
 Unix sockets. On Linux native vsock may also expose other host vsock services.
 Review those services before using this on a shared Linux host.

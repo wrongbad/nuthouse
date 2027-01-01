@@ -69,4 +69,7 @@ jobs:
               assert e.code == 405
               print(\"PROXY_CONNECTED\")"' | tee /tmp/output
           grep -q PROXY_CONNECTED /tmp/output
+          # Status fails while signed out, but shows that the Claude CLI runs in the VM.
+          python3 nuthouse.py proxy status | tee /tmp/status || true
+          grep -Eq 'claude +Claude CLI +not signed in' /tmp/status
           python3 nuthouse.py proxy stop

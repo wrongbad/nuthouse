@@ -68,8 +68,8 @@ def settings(paths, args):
                 or set(overrides) - vm.keys()):
             raise ValueError(f"{config}: expected command and/or [vm] resource settings")
         model = data.get("model", model)
-        if not isinstance(model, str) or not model.startswith("chatgpt/") or "\0" in model:
-            raise ValueError(f"{config}: expected model = 'chatgpt/MODEL'")
+        if not isinstance(model, str) or not model.startswith(("chatgpt/", "claude/")) or "\0" in model:
+            raise ValueError(f"{config}: expected model = 'chatgpt/MODEL' or 'claude/MODEL'")
         vm.update(overrides)
         argv = data.get("command", argv)
         if (not isinstance(argv, list) or not argv
@@ -258,7 +258,7 @@ def setup_report(base, binary, arch, missing):
 
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.epilog = "nuthouse proxy {start,stop,restart,status,login chatgpt}"
+    parser.epilog = "nuthouse proxy {start,stop,restart,status,login chatgpt,login claude}"
     parser.add_argument("--offline", action="store_true", help="plain VM without proxy or runtime injection")
     parser.add_argument("--plan", action="store_true", help="print plan without booting")
     parser.add_argument("--doctor", action="store_true", help="check prerequisites and show setup commands")
@@ -287,9 +287,9 @@ def run():
         action = args.argv[1:]
         if args.plan or args.doctor or args.offline or args.config_path or args.init_config:
             parser.error("run proxy management separately")
-        if action != ["login", "chatgpt"] and (len(action) != 1 or action[0] not in ("start", "stop", "restart", "status")):
+        if action not in (["login", "chatgpt"], ["login", "claude"]) and (len(action) != 1 or action[0] not in ("start", "stop", "restart", "status")):
             parser.error(parser.epilog)
-        proxy.manage(home, action[0])
+        proxy.manage(home, " ".join(action))
         return 0
     root = project(Path.cwd())
     key = hashlib.sha256(os.fsencode(root)).hexdigest()[:24]

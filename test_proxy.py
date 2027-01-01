@@ -1,5 +1,6 @@
 import contextlib
 import fcntl
+import io
 import json
 import os
 import queue
@@ -64,10 +65,13 @@ class ProxyTests(unittest.TestCase):
 
         with patch("platform.system", return_value="Darwin"), patch("shutil.which", return_value="vfkit"), \
                 patch("nuthouse.architecture", return_value="arm64"), patch.object(transport, "connect", dial), \
-                patch("nuthouse.install_base"), patch("nuthouse_proxy.runtime"), patch("subprocess.Popen", launch):
+                patch("nuthouse.install_base"), patch("nuthouse_proxy.runtime"), \
+                patch("nuthouse_proxy.claude"), patch("subprocess.Popen", launch):
             state = proxy.manage(self.home, "ensure")
             self.assertEqual(state, proxy.manage(self.home, "ensure"))
             self.assertEqual(len(starts), 1)
+            with self.assertRaisesRegex(ValueError, "proxy restart"):
+                proxy.manage(self.home, "login claude")
             proxy.admin(state, "crash")
             starts[0].join(timeout=2)
             self.assertNotEqual(state, proxy.manage(self.home, "ensure"))
@@ -97,7 +101,8 @@ class ProxyTests(unittest.TestCase):
                 self.assertEqual(source.getnames(), [])
 
     def test_block_unapproved_destination(self):
-        for target in ("127.0.0.1:80", "chatgpt.com.evil.org:443", "chatgpt.com:80"):
+        for target in ("127.0.0.1:80", "chatgpt.com.evil.org:443", "chatgpt.com:80",
+                       "api.anthropic.com:80", "statsig.anthropic.com:443"):
             client, server = socket.socketpair()
             with client, server, patch("socket.create_connection") as dial:
                 client.sendall(f"CONNECT {target} HTTP/1.1\r\n".encode())
@@ -156,3 +161,61 @@ class ProxyTests(unittest.TestCase):
             remote.shutdown(socket.SHUT_WR)
             worker.join(timeout=2)
             self.assertFalse(worker.is_alive())
+
+    def converse(self, script, typed):
+        """Run a guest command against the host side, with typed as its terminal input."""
+        host, guest = socket.socketpair()
+        read, write = os.pipe()
+        os.write(write, typed)
+        os.close(write)
+
+        def serve():
+            with guest:
+                code = transport.converse(guest, [sys.executable, "-c", script])
+                guest.sendall(f"\nexit {code}\n".encode())
+
+        worker = threading.Thread(target=serve, daemon=True)
+        worker.start()
+        shown = io.StringIO()
+        with host, open(read) as terminal, patch.object(sys, "stdin", terminal), \
+                contextlib.redirect_stdout(shown):
+            try:
+                proxy.converse(host, "login claude", True)
+            finally:
+                worker.join(timeout=5)
+        return shown.getvalue()
+
+    def test_login_passes_on_a_typed_code(self):
+        shown = self.converse("print('got', input('Paste code > '))", b"abc#def\n")
+        self.assertEqual(shown.strip(), "Paste code > got abc#def")
+        self.assertNotIn("exit", shown)
+
+    def test_login_failure(self):
+        with self.assertRaisesRegex(ValueError, "login claude failed"):
+            self.converse("input(); raise SystemExit(3)", b"bad\n")
+
+    def test_login_ends_when_host_hangs_up(self):
+        host, guest = socket.socketpair()
+        with guest:
+            host.close()
+            with self.assertRaises(ConnectionError):
+                transport.converse(guest, ["sleep", "60"])
+
+    def test_guest_installs_only_what_is_missing(self):
+        def archive(path, name):
+            with tarfile.open(path, "w:gz") as tar:
+                info = tarfile.TarInfo(name)
+                tar.addfile(info, io.BytesIO())
+            return path
+
+        seed = self.home / "seed"
+        proxy.seed(seed, archive(self.home / "r", "bin/akern"), {"role": "provider"},
+                   cli=archive(self.home / "c", "package/claude"))
+        real = tarfile.open
+        with patch("tarfile.open", lambda name=None, *args, **kw: real(
+                seed if name == "/dev/vdb" else name, *args, **kw)):
+            transport.unpack({"claude.tar.gz": self.home / "vm/claude-1"})
+            self.assertTrue((self.home / "vm/claude-1/package/claude").exists())
+            self.assertEqual(len(list((self.home / "vm").iterdir())), 1)
+            with self.assertRaisesRegex(RuntimeError, "other"):
+                transport.unpack({"other": self.home / "vm/other"})

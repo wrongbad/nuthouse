@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import secrets
+import select
 import shutil
 import socket
 import subprocess
@@ -25,32 +26,49 @@ DIGEST = {
 }
 
 
+# Anthropic's own build of the Claude CLI, from its npm platform packages.
+CLAUDE = "2.1.352"
+CLAUDE_DIGEST = {
+    "amd64": "aa6c5fe617c96991641336efaa28c37f302a8cd4ea30b7b2c1fae20c0932b2b6",
+    "arm64": "34f415063aba3eb8e8289d446cb1ceac4dc07021a9c81ee54d3e8d488e900b31",
+}
+
+
 def runtime(home, arch):
-    target = home / f"runtime-{arch}-{REV}.tar.gz"
+    return fetch(home / f"runtime-{arch}-{REV}.tar.gz", DIGEST[arch], "akern runtime",
+                 f"https://github.com/wrongbad/nuthouse/releases/download/runtime-{REV}/runtime-{arch}.tar.gz")
+
+
+def claude(home, arch):
+    name = "claude-code-linux-" + {"amd64": "x64", "arm64": "arm64"}[arch]
+    return fetch(home / f"{name}-{CLAUDE}.tgz", CLAUDE_DIGEST[arch], "Claude CLI",
+                 f"https://registry.npmjs.org/@anthropic-ai/{name}/-/{name}-{CLAUDE}.tgz")
+
+
+def fetch(target, digest, label, url):
     if not target.exists():
-        print("Downloading pinned akern runtime...", file=sys.stderr)
-        url = f"https://github.com/wrongbad/nuthouse/releases/download/runtime-{REV}/runtime-{arch}.tar.gz"
-        with tempfile.TemporaryDirectory(dir=home) as tmp:
-            download = Path(tmp) / "runtime"
+        print(f"Downloading pinned {label}...", file=sys.stderr)
+        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+            download = Path(tmp) / "download"
             with urllib.request.urlopen(url, timeout=90) as response, download.open("wb") as out:
                 while chunk := response.read(1024 * 1024):
                     if out.tell() + len(chunk) > 512 << 20:
-                        raise ValueError("runtime exceeds size limit")
+                        raise ValueError(f"{label} exceeds size limit")
                     out.write(chunk)
-            verify(download, arch)
+            verify(download, digest)
             download.replace(target)
     else:
-        verify(target, arch)
+        verify(target, digest)
     return target
 
 
-def verify(path, arch):
+def verify(path, digest):
     with path.open("rb") as src:
-        if hashlib.file_digest(src, "sha256").hexdigest() != DIGEST[arch]:
-            raise ValueError(f"runtime checksum mismatch: {path}")
+        if hashlib.file_digest(src, "sha256").hexdigest() != digest:
+            raise ValueError(f"checksum mismatch: {path}")
 
 
-def seed(path, package, cfg, root=None, fresh=False):
+def seed(path, package, cfg, root=None, fresh=False, cli=None):
     import nuthouse
     payload = Path(transport.__file__).read_text()
     argv = ["python3", "-I", "-c", payload, json.dumps(dict(cfg, revision=REV))]
@@ -65,14 +83,21 @@ def seed(path, package, cfg, root=None, fresh=False):
         nuthouse.make_seed(path, root, argv, fresh)
     with tarfile.open(path, "a") as tar:
         tar.add(package, arcname="runtime.tar.gz", recursive=False)
+        if cli:
+            tar.add(cli, arcname="claude.tar.gz", recursive=False)
+
+
+# ChatGPT and its device login, then the Claude API and its sign-in.
+EGRESS = ("auth.openai.com", "chatgpt.com",
+          "api.anthropic.com", "claude.ai", "platform.claude.com")
 
 
 def egress(client):
-    """Accept only HTTPS CONNECT to ChatGPT and its device login service."""
+    """Accept only HTTPS CONNECT to the providers in EGRESS."""
     client.settimeout(10)
     line = transport.read_line(client).rstrip(b"\r")
     allowed = {f"CONNECT {host}:443 HTTP/1.1".encode(): host
-               for host in ("auth.openai.com", "chatgpt.com")}
+               for host in EGRESS}
     if line not in allowed:
         client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
         return
@@ -145,11 +170,13 @@ def supervise(folder):
         if not disk.exists():
             nuthouse.clone(base / "root.raw", disk, 8 << 30, system)
         cmd = nuthouse.command(system, platform.machine(), base, disk, request,
-                            dict(cpus=2, memory_mib=1024))
-        state = dict(secret=secrets.token_hex(32))
+                            dict(cpus=2, memory_mib=2048))
+        state = dict(secret=secrets.token_hex(32), claude=CLAUDE)
         configure(folder, state, cmd)
-        seed(request, runtime(home, nuthouse.architecture()), dict(
-            role="provider", secret=state["secret"], egress=state["egress"]))
+        arch = nuthouse.architecture()
+        seed(request, runtime(home, arch), dict(
+            role="provider", secret=state["secret"], egress=state["egress"], claude=CLAUDE),
+            cli=claude(home, arch))
         state_file = folder / "state.json"
         state_file.write_text(json.dumps(state))
         try:
@@ -174,17 +201,51 @@ def admin(state, action):
         address = tuple(address)
     with transport.connect(address, 2) as sock:
         sock.sendall(f"{state['secret']}\n{action}\n".encode())
-        if action in ("login", "status"):
-            sock.settimeout(1200)
-            while True:
-                line = transport.read_line(sock, 16384)
+        if action == "status" or action.startswith("login "):
+            # Only the Claude CLI asks for input, the code its sign-in page shows.
+            return converse(sock, action, action == "login claude")
+        return transport.read_line(sock)
+
+
+def converse(sock, action, typed):
+    """Show a guest command's output, pass on typed lines, and check its exit status."""
+    sock.settimeout(30)
+    sources = [sock, sys.stdin] if typed else [sock]
+    tail = b""
+    sent = False
+    while True:
+        readable = select.select(sources, [], [], 1200)[0]
+        if not readable:
+            raise ValueError(f"proxy {action} timed out")
+        if sock in readable:
+            data = sock.recv(16384)
+            if not data:
+                raise ConnectionError("incomplete control message")
+            *lines, tail = (tail + data).split(b"\n")
+            for line in lines:
                 if line.startswith(b"exit "):
                     if line != b"exit 0":
                         raise ValueError(f"proxy {action} failed")
                     return
-                print(line.decode(errors="replace"), flush=True)
-        else:
-            return transport.read_line(sock)
+                show(line + b"\n")
+            # A prompt has no newline. Hold back only what may become the exit line.
+            if not b"exit ".startswith(tail[:5]):
+                show(tail)
+                tail = b""
+        elif typed:
+            line = os.read(sys.stdin.fileno(), 4096)
+            if line:
+                sock.sendall(line)
+                sent = True
+            elif sent:
+                sources.remove(sys.stdin)
+            else:
+                raise ValueError("sign-in needs a terminal to paste the code into")
+
+
+def show(data):
+    sys.stdout.write(data.decode(errors="replace"))
+    sys.stdout.flush()
 
 
 def ready(folder):
@@ -237,6 +298,7 @@ def manage(home, action):
                 raise ValueError(f"missing {binary}; run nuthouse --doctor")
             nuthouse.install_base(home / "base", nuthouse.architecture())
             runtime(home, nuthouse.architecture())
+            claude(home, nuthouse.architecture())
             print("Starting shared proxy VM...", file=sys.stderr)
             bootstrap = ("import sys;sys.path.insert(0,sys.argv[1]);"
                          "from nuthouse_proxy import supervise,Path;sys.exit(supervise(Path(sys.argv[2])))")
@@ -245,14 +307,17 @@ def manage(home, action):
                                           str(Path(__file__).resolve().parent), str(folder)],
                                          start_new_session=True, stdin=subprocess.DEVNULL,
                                          stdout=output, stderr=subprocess.STDOUT)
-        deadline = time.monotonic() + 90
+        deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
             if child and child.poll() is not None:
                 break
             state = ready(folder) if running(folder) else None
             if state:
-                if action == "login":
-                    admin(state, "login")
+                if action.startswith("login "):
+                    if state.get("claude") != CLAUDE:
+                        raise ValueError("the running proxy is from another version; "
+                                         "run nuthouse proxy restart, then log in")
+                    admin(state, action)
                 elif action != "ensure":
                     print("Proxy ready")
                 return state

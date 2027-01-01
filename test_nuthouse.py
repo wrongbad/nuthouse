@@ -44,6 +44,13 @@ class Tests(unittest.TestCase):
             self.personal.write_text("[vm]\n" + value)
             self.assertNotEqual(self.plan().returncode, 0)
 
+    def test_model(self):
+        for model in ("chatgpt/gpt-5.5", "claude/opus"):
+            self.personal.write_text(f'model = "{model}"')
+            self.assertEqual(json.loads(self.plan().stdout)["model"], model)
+        self.personal.write_text('model = "anthropic/opus"')
+        self.assertNotEqual(self.plan().returncode, 0)
+
     def test_backends(self):
         for system, arch in [("Linux", "aarch64"), ("Linux", "x86_64"), ("Darwin", "arm64")]:
             cmd = nuthouse.command(system, arch, self.home, "disk", "seed",

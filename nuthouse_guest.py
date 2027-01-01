@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import selectors
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -82,9 +83,38 @@ def read_line(sock, limit=256):
     raise ConnectionError("incomplete control message")
 
 
+def converse(client, command):
+    """Run a command on the host's terminal. It ends early if the host hangs up."""
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, bufsize=0, start_new_session=True)
+    try:
+        with process.stdin, process.stdout, selectors.DefaultSelector() as poll:
+            poll.register(client, selectors.EVENT_READ)
+            poll.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                for key, _ in poll.select():
+                    if key.fileobj is client:
+                        data = client.recv(4096)
+                        if not data:
+                            raise ConnectionError("host hung up")
+                        try:
+                            process.stdin.write(data)
+                        except BrokenPipeError:
+                            pass  # It has finished. Its output is still to come.
+                    elif data := process.stdout.read(65536):
+                        client.sendall(data)
+                    else:
+                        return process.wait()
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+
+
 def provider(cfg):
     listen(("127.0.0.1", 8378), lambda c: forward(c, (2, cfg["egress"])))
-    os.environ.update(HTTPS_PROXY="http://127.0.0.1:8378", NO_PROXY="localhost,127.0.0.1")
+    os.environ.update(HTTPS_PROXY="http://127.0.0.1:8378", NO_PROXY="localhost,127.0.0.1",
+                      DISABLE_UPDATES="1", DISABLE_TELEMETRY="1", DISABLE_ERROR_REPORTING="1")
     service = subprocess.Popen(["akern-proxy", "serve", "--port", "8377"])
     done = threading.Event()
     management = threading.Lock()
@@ -100,11 +130,14 @@ def provider(cfg):
         elif action == b"stop":
             client.sendall(b"stopping\n")
             done.set()
-        elif action in (b"login", b"status"):
+        elif action in (b"login chatgpt", b"login claude", b"status"):
+            client.settimeout(None)
+            verb, *names = action.decode().split()
             with management:
-                result = subprocess.run(["akern-proxy", action.decode(), "chatgpt"],
-                                        stdout=client, stderr=client, stdin=subprocess.DEVNULL)
-                client.sendall(f"\nexit {result.returncode}\n".encode())
+                codes = [converse(client, ["akern-proxy", verb, name])
+                         for name in names or ("chatgpt", "claude")]
+                # Status is good when either account is signed in.
+                client.sendall(f"\nexit {min(map(abs, codes))}\n".encode())
 
     try:
         listen((socket.VMADDR_CID_ANY, 8380), admin)
@@ -121,24 +154,38 @@ def provider(cfg):
                 service.wait()
 
 
+def unpack(missing):
+    """Install archives from the request disk, each complete or not at all."""
+    if not missing:
+        return
+    with tarfile.open("/dev/vdb", "r|") as request:
+        for item in request:
+            target = missing.pop(item.name, None)
+            if target:
+                stage = target.with_name(target.name + ".tmp")
+                if stage.exists():
+                    shutil.rmtree(stage)
+                stage.mkdir(parents=True)
+                with tarfile.open(fileobj=request.extractfile(item), mode="r|gz") as archive:
+                    archive.extractall(stage, filter="data")
+                stage.rename(target)
+            if not missing:
+                return
+    raise RuntimeError(f"missing {', '.join(missing)}")
+
+
 def main():
     cfg = json.loads(sys.argv[1])
-    root = Path.home() / ".nuthouse" / cfg["revision"]
-    if not root.is_dir():
-        stage = root.with_suffix(".tmp")
-        if stage.exists():
-            shutil.rmtree(stage)
-        stage.mkdir(parents=True)
-        with tarfile.open("/dev/vdb", "r|") as request:
-            for item in request:
-                if item.name == "runtime.tar.gz":
-                    with tarfile.open(fileobj=request.extractfile(item), mode="r|gz") as archive:
-                        archive.extractall(stage, filter="data")
-                    break
-            else:
-                raise RuntimeError("missing runtime")
-        stage.rename(root)
-    os.environ["PATH"] = str(root / "bin") + ":" + os.environ["PATH"]
+    home = Path.home() / ".nuthouse"
+    root = home / cfg["revision"]
+    wanted = {"runtime.tar.gz": root}
+    path = [root / "bin"]
+    if "claude" in cfg:
+        cli = home / f"claude-{cfg['claude']}"
+        wanted["claude.tar.gz"] = cli
+        path.append(cli / "package")
+    unpack({name: target for name, target in wanted.items() if not target.is_dir()})
+    os.environ["PATH"] = ":".join([*map(str, path), os.environ["PATH"]])
     if cfg["role"] == "provider":
         provider(cfg)
         return
