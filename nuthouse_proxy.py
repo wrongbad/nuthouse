@@ -8,6 +8,7 @@ from pathlib import Path
 import platform
 import secrets
 import select
+import shlex
 import shutil
 import socket
 import subprocess
@@ -25,6 +26,8 @@ DIGEST = {
     "arm64": "8a8ff5ead37aaabe28c7c05bff82eb474417d4e2679d472e68d16524d79406f7",
 }
 
+
+BOOT_SECONDS = 90
 
 # Anthropic's own build of the Claude CLI, from its npm platform packages.
 CLAUDE = "2.1.352"
@@ -302,6 +305,41 @@ def ready(folder):
     return None
 
 
+def age(folder):
+    """Seconds since the running VM was launched, or 0 while that is being prepared."""
+    try:
+        return time.time() - (folder / "state.json").stat().st_mtime
+    except FileNotFoundError:
+        return 0
+
+
+def unreachable(folder, stopping=False):
+    """Explain a proxy that is running but does not answer, and how to get out of it."""
+    if age(folder) < BOOT_SECONDS:
+        return f"the proxy VM is still starting; try again in a minute, or see {folder / 'daemon.log'}"
+    since = time.strftime("%b %d %H:%M", time.localtime(time.time() - age(folder)))
+    problem = f"a proxy VM has been running since {since}, but does not answer"
+    if not stopping:
+        return f"{problem}.\nRestart it with: nuthouse proxy restart"
+    # Its processes hold this file open, whatever version or path started them.
+    holders = f"lsof {shlex.quote(str(folder / 'running'))}"
+    return (f"{problem}, so it cannot be shut down cleanly.\n"
+            f"See its processes with: {holders}\n"
+            f"As a last resort, kill them and retry. That is like cutting its power: "
+            f"recent changes to saved logins may be lost.")
+
+
+def start_failure(folder, child):
+    log = folder / "daemon.log"
+    if child.poll() is None:
+        console = folder / "console.log"
+        where = f"{console} and {log}" if console.exists() else log
+        return f"the proxy VM started but did not answer within {BOOT_SECONDS} seconds; see {where}"
+    lines = log.read_text(errors="replace").strip().splitlines()
+    reason = lines[-1][:300] if lines else "no output"
+    return f"the proxy VM stopped while starting: {reason}\nFull log: {log}"
+
+
 def manage(home, action):
     import nuthouse
     folder = home / "proxy"
@@ -320,13 +358,18 @@ def manage(home, action):
                 return
             state = ready(folder)
             if not state:
-                raise ValueError(f"proxy running but not ready; see {log}")
+                raise ValueError(unreachable(folder))
             print("Proxy ready")
             admin(state, "status")
             return
         if action in ("stop", "restart"):
             if live:
-                admin(load(folder), "stop")
+                try:
+                    admin(load(folder), "stop")
+                except OSError as exc:
+                    if running(folder):
+                        raise ValueError(unreachable(folder, stopping=True)) from exc
+                print("Stopping the proxy VM...", file=sys.stderr)
                 deadline = time.monotonic() + 40
                 while running(folder):
                     if time.monotonic() >= deadline:
@@ -355,7 +398,9 @@ def manage(home, action):
                                          stdout=output, stderr=subprocess.STDOUT)
         elif not ready(folder):
             print("Waiting for the proxy VM to respond...", file=sys.stderr)
-        deadline = time.monotonic() + 90
+        # One that had time to boot gets a few tries, not another full wait.
+        patience = BOOT_SECONDS if child or age(folder) < BOOT_SECONDS else 5
+        deadline = time.monotonic() + patience
         while time.monotonic() < deadline:
             if child and child.poll() is not None:
                 break
@@ -375,8 +420,7 @@ def manage(home, action):
                     print("Proxy ready")
                 return state
             time.sleep(.3)
-        hint = "" if child else "try nuthouse proxy restart, or "
-        raise ValueError(f"proxy failed to become ready; {hint}see {log}")
+        raise ValueError(start_failure(folder, child) if child else unreachable(folder))
 
 
 if __name__ == "__main__":

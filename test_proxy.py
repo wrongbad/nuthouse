@@ -7,10 +7,12 @@ import os
 import queue
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -272,3 +274,36 @@ class ProxyTests(unittest.TestCase):
         with contextlib.redirect_stdout(None):
             proxy.manage(new, "stop")
         self.assertEqual(seen, [b"s", b"stop"])
+
+    def test_unreachable_proxy_is_reported_quickly(self):
+        self.folder.mkdir()
+        state = self.folder / "state.json"
+        state.write_text(json.dumps(dict(admin="/moved/admin.sock", secret="s")))
+        os.utime(state, (0, 0))
+        expected = dict(ensure="proxy restart", status="proxy restart", stop="lsof", restart="lsof")
+        with (self.folder / "running").open("a") as lock, contextlib.redirect_stderr(None):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for action, fix in expected.items():
+                with self.subTest(action):
+                    began = time.monotonic()
+                    with self.assertRaisesRegex(ValueError, "(?s)does not answer.*" + fix):
+                        proxy.manage(self.home, action)
+                    self.assertLess(time.monotonic() - began, 8)
+            os.utime(state)
+            with self.assertRaisesRegex(ValueError, "still starting"):
+                proxy.manage(self.home, "stop")
+
+    def test_failed_start_gives_the_reason(self):
+        real = subprocess.Popen
+
+        def launch(*args, **kwargs):
+            child = real([sys.executable, "-c", "print('vfkit: bad disk')"], stdout=kwargs["stdout"])
+            child.wait()
+            return child
+
+        with patch("platform.system", return_value="Darwin"), patch("shutil.which", return_value="vfkit"), \
+                patch("nuthouse.architecture", return_value="arm64"), patch("nuthouse.install_base"), \
+                patch("nuthouse_proxy.runtime"), patch("subprocess.Popen", launch), \
+                contextlib.redirect_stderr(None):
+            with self.assertRaisesRegex(ValueError, "stopped while starting: vfkit: bad disk"):
+                proxy.manage(self.home, "start")
