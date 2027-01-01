@@ -1,5 +1,98 @@
 # nuthouse
 
+Runs an agent image on a project, in a container that can reach models but not
+the internet. Your files, logins and other projects stay out of its reach.
+Needs Python 3.11+ and the `docker` command, with Colima, Docker Desktop or
+Docker Engine behind it.
+
+This is a first version. The launcher that gave each project its own VM is still
+here as `nuthouse-vm`, described [below](#the-vm-launcher).
+
+## First run on a Mac
+
+    brew install colima docker
+    colima start --mount none --cpu 4 --memory 8
+    uv tool install --force -e .
+
+`--mount none` matters. By default Colima gives its VM write access to your home
+folder. nuthouse doesn't need that.
+
+Build akern and the model proxy from an akern-python checkout, then sign in.
+
+    docker build -t akern:dev path/to/akern-python
+    docker build -t akern-proxy:dev --target proxy path/to/akern-python
+    nuthouse proxy login chatgpt    # or: nuthouse proxy login claude
+
+Then, in any project:
+
+    nuthouse run akern:dev          # the image's own command, akern-tui
+    nuthouse run akern:dev bash     # or any other
+
+The first run asks for a model, such as `chatgpt/gpt-5.5` or `claude/opus`.
+After changing akern, build `akern:dev` again and the next run uses it.
+
+## Internet
+
+Off by default.
+
+    nuthouse net on                 # saved for this project, from the next run
+    nuthouse run --net akern:dev    # this run only
+    nuthouse run --no-net akern:dev
+
+With internet on, an agent can send anything it can read to anyone, and may reach
+devices on your local network. It never sees the proxy's logins either way.
+
+## Project dependencies
+
+Put a Dockerfile in `.nuthouse/Dockerfile`. It is built with the project folder as
+its context, and needs to know nothing about the agent.
+
+    FROM node:22
+    RUN apt-get update && apt-get install -y postgresql-client
+
+Without one, the project gets a small Debian image with git, curl and ripgrep.
+
+## Agent images
+
+An agent image keeps everything it needs in `/opt/agent`, with its commands in
+`/opt/agent/bin`. nuthouse copies that folder onto the project image, and keeps the
+agent image's environment and default command. Either image can change alone.
+
+Any other image runs as it is, without `.nuthouse/Dockerfile`. To combine the two,
+name that image in the Dockerfile's `FROM`.
+
+The model API is at `http://127.0.0.1:8377/v1` in every container. It speaks OpenAI's
+Responses API, so Claude Code can't use it, and nor can Codex with Claude models.
+
+## What is kept
+
+| | |
+| --- | --- |
+| `/workspace` | Kept per project. Starts as a copy of the last commit, without Git history or uncommitted files |
+| `$HOME` | Kept per project: agent settings and history |
+| Everything else | Gone when the run ends. Put packages in `.nuthouse/Dockerfile` |
+| Logins | Kept in the `nuthouse-logins` volume, which only the proxy can see |
+
+Changes in the workspace don't reach your checkout by themselves, and there is no
+export command yet. To copy the workspace out, find its volume by project and use Docker.
+
+    docker volume ls --filter label=nuthouse.project=$PWD
+    docker run --rm -v VOLUME:/workspace:ro akern:dev tar -C /workspace -cf - . > out.tar
+
+`docker volume prune -a` and `colima delete` delete workspaces and logins.
+
+## Limits
+
+* Containers share one kernel, so a kernel exploit could reach other projects and
+  the logins. For code you distrust, use a separate Colima profile.
+* Any process in a project can use your subscription while it runs.
+* The proxy has normal internet access. `nuthouse-vm` limits it to five hosts.
+
+# The VM launcher
+
+`nuthouse-vm` gives each project its own VM. In this section, read `nuthouse` as
+`nuthouse-vm`. Its projects and logins are separate from the ones above.
+
 Experimental Linux project VM launcher for macOS (vfkit) and Linux
 (QEMU/KVM). Python 3.11+, no runtime Python dependencies. One shared proxy VM
 serves multiple project VMs. Use disposable projects until export is available.

@@ -9,7 +9,8 @@ requires-python = ">=3.11"
 description = "Per-project Linux VM launcher for akern"
 
 [project.scripts]
-nuthouse = "nuthouse:main"
+nuthouse = "nuthouse_docker:main"
+nuthouse-vm = "nuthouse:main"
 
 [tool.setuptools]
-py-modules = ["nuthouse", "nuthouse_proxy", "nuthouse_guest"]
+py-modules = ["nuthouse", "nuthouse_docker", "nuthouse_proxy", "nuthouse_guest"]
