@@ -71,9 +71,14 @@ def reachable():
     try:
         docker("version", "--format", "{{.Server.Version}}")
     except FileNotFoundError:
-        raise Problem("the docker command is missing. On a Mac: brew install docker colima") from None
+        raise Problem("the docker command is missing. Install any Docker, such as Docker Desktop, "
+                      "Docker Engine or Colima") from None
     except Problem as error:
         return str(error)
+
+
+def docker_address():
+    return os.getenv("DOCKER_HOST") or docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
 
 
 def confirm(question, default=False):
@@ -139,7 +144,9 @@ def join(tag, base, agent=None):
                  input=JOIN + (JOIN_AGENT if agent else ""))
 
 
-# Colima: a Linux VM that runs Docker on a Mac. It sees only the folders that are shared with it.
+# Any Docker will do. This section is for Colima only: a Linux VM that runs Docker on a Mac, and
+# sees only the folders that are shared with it. A Docker that answers is used as it is, and an
+# address in DOCKER_HOST or DOCKER_CONTEXT is never replaced.
 
 def above_home(path):
     """Whether a folder is the home folder or contains it, and so is too much to share."""
@@ -149,6 +156,7 @@ def above_home(path):
 class Colima:
     def __init__(self, folder, profile):
         self.folder, self.profile = folder, profile
+        self.address = f"unix://{folder / profile / 'docker.sock'}"
         name = "colima" if profile == "default" else f"colima-{profile}"
         self.ssh = ["ssh", "-F", str(folder / "_lima" / name / "ssh.config"), f"lima-{name}"]
         env = {"LIMA_HOME": str(folder / "_lima"), **os.environ}
@@ -165,13 +173,14 @@ class Colima:
         """Return the Colima that docker talks to, or would if it were started."""
         if not (folder := cls.home()):
             return None
-        address = os.getenv("DOCKER_HOST") or docker(
-            "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+        address = docker_address()
         socket = Path(address.removeprefix("unix://"))
         if socket.parent.parent.resolve() == folder.resolve():
             return cls(folder, socket.parent.name)
-        # A stopped Colima leaves docker with its standard address, where nothing answers.
-        if not running and address == "unix:///var/run/docker.sock":
+        # Docker may still point at an app that isn't running, such as Docker Desktop. A stopped
+        # Colima also leaves it pointing elsewhere. Only an address set for this shell is final.
+        chosen = os.getenv("DOCKER_HOST") or os.getenv("DOCKER_CONTEXT")
+        if not running and not chosen and address.startswith("unix://"):
             return cls(folder, "default")
         return None
 
@@ -226,6 +235,12 @@ def prepare_docker(root=None):
         if problem:
             raise Problem(f"{problem}\nIs Docker running?")
         return
+    if problem and docker_address() != colima.address:
+        say("Docker isn't running, so nuthouse is using Colima instead.\n"
+            "Images built with another Docker have to be built again there")
+    os.environ["DOCKER_HOST"] = colima.address
+    if problem and colima.running:
+        problem = reachable()
     share = None if not root or colima.sees(root) else root
     if not problem:
         if not share:
@@ -260,7 +275,7 @@ class ProjectVM:
         if not colima.running or not colima.sees(self.here.root):
             colima.start(None if colima.sees(self.here.root) else self.here.root, "--activate=false")
         digest = inspect("image", joined)["Id"].split(":")[-1][:12]
-        os.environ["DOCKER_HOST"] = f"unix://{colima.folder / colima.profile / 'docker.sock'}"
+        os.environ["DOCKER_HOST"] = colima.address
         try:
             self.load(joined, f"{joined}:{digest}", main)
             with tempfile.TemporaryDirectory(prefix="nut-", dir="/tmp") as folder:

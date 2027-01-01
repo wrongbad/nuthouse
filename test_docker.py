@@ -95,9 +95,12 @@ class Tests(unittest.TestCase):
         self.addCleanup(home.stop)
         env = patch.dict(os.environ, XDG_CONFIG_HOME=str(self.root.parent / "config"))
         env.start()
+        os.environ.pop("DOCKER_HOST", None)
         self.addCleanup(env.stop)
 
     def nut(self, *argv):
+        if os.environ.get("DOCKER_HOST", "").endswith("/.colima/default/docker.sock"):
+            del os.environ["DOCKER_HOST"]  # left by the last command, which was its own process
         with contextlib.redirect_stderr(io.StringIO()) as self.said:
             return nut.main(argv)
 
@@ -248,12 +251,27 @@ class Tests(unittest.TestCase):
         self.assertNotIn(nut.SOCKETS, str(call))
         self.assertFalse(self.docker.colima)
 
+    def test_colima_stands_in_for_docker_desktop_that_is_not_running(self):
+        desktop = f"unix://{self.home}/.docker/run/docker.sock"
+        self.on_colima(up=False)
+        self.docker.address = desktop
+        self.launched("agent:dev")
+        self.assertEqual(self.docker.colima, [
+            ["start", "--profile", "default", "--mount", f"{self.root}:w"]])
+        self.assertIn("using Colima", self.said.getvalue())
+        self.assertEqual(os.environ["DOCKER_HOST"], f"unix://{self.home}/.colima/default/docker.sock")
+
+    def test_docker_address_set_for_the_shell_is_final(self):
+        self.on_colima(up=False)
+        for choice in (dict(DOCKER_HOST="unix:///somewhere.sock"), dict(DOCKER_CONTEXT="other")):
+            with patch.dict(os.environ, choice):
+                self.assertEqual(self.nut("agent:dev"), 1)
+        self.assertFalse(self.docker.colima)
+
     def test_other_docker_is_left_alone(self):
         self.on_colima("/other")
         self.docker.address = "unix:///Users/me/.docker/run/docker.sock"
         self.launched("agent:dev")
-        self.docker.up = False
-        self.assertEqual(self.nut("agent:dev"), 1)
         self.assertFalse(self.docker.colima)
 
 

@@ -10,12 +10,16 @@ here as `nuthouse-vm`, described [below](#the-vm-launcher).
 
 ## First run on a Mac
 
-    brew install colima docker
     uv tool install --force -e .
+
+Any Docker works, and nuthouse uses the one that your `docker` command points at. If you have
+none, Colima is a free one without an app:
+
+    brew install colima docker
+    colima start --mount ~/code:w --cpu 4 --memory 8
 
 Build akern and the model proxy from an akern-python checkout, then sign in.
 
-    colima start --mount ~/code:w --cpu 4 --memory 8
     docker build -t akern:dev path/to/akern-python
     docker build -t akern-proxy:dev --target proxy path/to/akern-python
     nuthouse proxy login chatgpt    # or: nuthouse proxy login claude
@@ -31,12 +35,18 @@ After changing akern, build `akern:dev` again and the next run uses it.
 
 `nuthouse IMAGE` is short for `nuthouse run IMAGE`, and options go before the image.
 
-## Sharing folders with Colima
+## Using Colima
+
+Skip this if you use another Docker. Only `--vm` needs Colima.
 
 Colima runs Docker in a Linux VM, which sees only the folders you share with it. nuthouse
 starts Colima if it is stopped, and shares a project the first time you run there.
 Sharing a new folder restarts the VM, so nuthouse asks first if that would stop other
 containers.
+
+With more than one Docker, nuthouse uses Colima only if `docker` points at it, or if the one it
+points at isn't running. nuthouse tells you when it does that. It never replaces an address in
+`DOCKER_HOST` or `DOCKER_CONTEXT`. Each Docker has its own images.
 
 **Recommended: share the folder that holds your projects, once.** Then there are no restarts.
 In this example that is `~/code`.
