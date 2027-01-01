@@ -39,7 +39,8 @@ class Docker:
             case ["image", "inspect", name] if name in self.images:
                 out = json.dumps([{"Config": self.images[name]}])
             case ["container", "inspect", nut.PROXY]:
-                out = json.dumps([{"State": {"Running": True}}])
+                out = json.dumps([{"State": {"Running": True}, "Config": {
+                    "Labels": {"nuthouse.bridge": nut.bridge_image()}}}])
             case ["volume", "inspect", name] if name in self.volumes:
                 out = json.dumps([{"Name": name}])
             case [_, "inspect", _]:
@@ -233,6 +234,19 @@ class Tests(unittest.TestCase):
         self.on_colima(up=False)
         self.nut("proxy", "status")
         self.assertEqual(self.docker.colima[0][-2:], ["--mount", "none"])
+
+    def test_own_vm_needs_colima(self):
+        self.assertEqual(self.nut("--vm", "agent:dev"), 1)
+        self.assertIn("needs Colima", self.said.getvalue())
+
+    def test_own_vm_leaves_the_shared_one_alone(self):
+        self.on_colima("/other")
+        with patch.object(nut.ProjectVM, "use") as use:
+            use.return_value.__enter__.return_value = ["--mount", "model"]
+            call = self.launched("--vm", "agent:dev")
+        self.assertIn("model", call)
+        self.assertNotIn(nut.SOCKETS, str(call))
+        self.assertFalse(self.docker.colima)
 
     def test_other_docker_is_left_alone(self):
         self.on_colima("/other")

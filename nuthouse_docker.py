@@ -1,5 +1,6 @@
 """Run an agent image on a project, in a container that reaches models but not the internet."""
 import argparse
+import contextlib
 import csv
 import hashlib
 import io
@@ -7,8 +8,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 
 from nuthouse import project
 
@@ -82,8 +87,10 @@ def confirm(question, default=False):
 
 def build(tag, *args, **options):
     """Build an image quietly, and show the whole log if that fails."""
+    # Attestations would give an unchanged image a new ID each time.
+    env = {**os.environ, "BUILDX_NO_DEFAULT_ATTESTATIONS": "1"}
     done = subprocess.run(["docker", "build", "-t", tag, *args], stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, text=True, **options)
+                          stderr=subprocess.STDOUT, text=True, env=env, **options)
     if done.returncode:
         raise Problem(f"{done.stdout.strip()}\ncould not build {tag}")
     return tag
@@ -141,25 +148,23 @@ def above_home(path):
 
 class Colima:
     def __init__(self, folder, profile):
-        self.profile = profile
+        self.folder, self.profile = folder, profile
         name = "colima" if profile == "default" else f"colima-{profile}"
+        self.ssh = ["ssh", "-F", str(folder / "_lima" / name / "ssh.config"), f"lima-{name}"]
         env = {"LIMA_HOME": str(folder / "_lima"), **os.environ}
         # Colima's own commands don't list the shared folders, but Lima's do.
         found = subprocess.run(["limactl", "list", "--json", name], stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, text=True, env=env)
         self.exists = found.returncode == 0 and bool(found.stdout.strip())
-        config = json.loads(found.stdout.splitlines()[0])["config"] if self.exists else {}
-        self.shared = config.get("mounts") or []
+        vm = json.loads(found.stdout.splitlines()[0]) if self.exists else {}
+        self.running = vm.get("status") == "Running"
+        self.shared = vm.get("config", {}).get("mounts") or []
 
     @classmethod
     def find(cls, running):
         """Return the Colima that docker talks to, or would if it were started."""
-        if not shutil.which("colima") or not shutil.which("limactl"):
+        if not (folder := cls.home()):
             return None
-        explicit = Path(os.getenv("COLIMA_HOME") or "/nonexistent")
-        folder = explicit if explicit.exists() else Path.home() / ".colima"
-        if not folder.exists() and (xdg := os.getenv("XDG_CONFIG_HOME")):
-            folder = Path(xdg) / "colima"
         address = os.getenv("DOCKER_HOST") or docker(
             "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
         socket = Path(address.removeprefix("unix://"))
@@ -170,11 +175,22 @@ class Colima:
             return cls(folder, "default")
         return None
 
+    @staticmethod
+    def home():
+        """Return the folder where Colima keeps its VMs, or None without Colima."""
+        if not shutil.which("colima") or not shutil.which("limactl"):
+            return None
+        explicit = Path(os.getenv("COLIMA_HOME") or "/nonexistent")
+        folder = explicit if explicit.exists() else Path.home() / ".colima"
+        if not folder.exists() and (xdg := os.getenv("XDG_CONFIG_HOME")):
+            folder = Path(xdg) / "colima"
+        return folder
+
     def sees(self, root):
         return any(m.get("writable") and root.is_relative_to(Path(m["location"]).resolve())
                    for m in self.shared)
 
-    def start(self, add=None):
+    def start(self, add=None, *extra):
         """Start the VM, with its folders and perhaps one more. Anything else it has is kept."""
         folders = list(self.shared)
         if add:
@@ -195,7 +211,7 @@ class Colima:
         if not self.exists:
             options += ["--cpu", str(min(4, os.cpu_count() or 2)), "--memory", "4"]
         say("Starting Colima...")
-        self.command("start", *options)
+        self.command("start", *options, *extra)
 
     def command(self, verb, *options):
         if subprocess.call(["colima", verb, "--profile", self.profile, *options], stdout=sys.stderr):
@@ -228,11 +244,97 @@ def prepare_docker(root=None):
         raise Problem(f"Colima started, but Docker does not answer: {problem}")
 
 
+class ProjectVM:
+    """A Colima VM for one project, which shares no kernel or Docker with anything else."""
+
+    def __init__(self, here):
+        if not (folder := Colima.home()):
+            raise Problem("--vm needs Colima. On a Mac: brew install colima")
+        self.here, self.colima = here, Colima(folder, f"nut-{here.key[:8]}")
+
+    @contextlib.contextmanager
+    def use(self, joined):
+        """Send docker commands to this VM, with the image loaded and a way to the model proxy."""
+        main = dict(os.environ)
+        colima = self.colima
+        if not colima.running or not colima.sees(self.here.root):
+            colima.start(None if colima.sees(self.here.root) else self.here.root, "--activate=false")
+        digest = inspect("image", joined)["Id"].split(":")[-1][:12]
+        os.environ["DOCKER_HOST"] = f"unix://{colima.folder / colima.profile / 'docker.sock'}"
+        try:
+            self.load(joined, f"{joined}:{digest}", main)
+            with tempfile.TemporaryDirectory(prefix="nut-", dir="/tmp") as folder:
+                relay(f"{folder}/model.sock", main)
+                inside = f"/tmp/{Path(folder).name}.sock"
+                tunnel = subprocess.Popen(
+                    [*colima.ssh[:-1], "-N", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+                     "-o", "ExitOnForwardFailure=yes", "-R", f"{inside}:{folder}/model.sock",
+                     colima.ssh[-1]], stdin=subprocess.DEVNULL, start_new_session=True)
+                try:
+                    self.wait(tunnel, inside)
+                    yield ["--mount", csv_line("type=bind", f"source={inside}", f"target={SOCKET}")]
+                finally:
+                    tunnel.terminate()
+                    tunnel.wait()
+                    subprocess.run([*colima.ssh, "rm", "-f", inside], stdin=subprocess.DEVNULL)
+        finally:
+            idle = not docker("ps", "-q")
+            os.environ.clear()
+            os.environ.update(main)
+            if idle:
+                say("Stopping this project's VM...")
+                colima.command("stop")
+
+    def wait(self, tunnel, path):
+        deadline = time.monotonic() + 20
+        while tunnel.poll() is None and time.monotonic() < deadline:
+            if subprocess.run([*self.colima.ssh, "test", "-S", path],
+                              stdin=subprocess.DEVNULL).returncode == 0:
+                return
+            time.sleep(0.2)
+        raise Problem("could not connect this project's VM to the model proxy")
+
+    def load(self, joined, tag, main):
+        """Copy the image in, unless it is there, and drop the one it replaces."""
+        if inspect("image", tag):
+            return
+        say("Copying the image into this project's VM...")
+        old = docker("image", "ls", joined, "--format", "{{.Repository}}:{{.Tag}}").split()
+        save = subprocess.Popen(["docker", "save", joined], stdout=subprocess.PIPE, env=main)
+        docker("load", stdin=save.stdout)
+        save.stdout.close()
+        if save.wait():
+            raise Problem(f"could not save {joined}")
+        docker("tag", joined, tag)
+        for name in old:
+            if name not in (tag, f"{joined}:latest"):
+                docker("image", "rm", name)
+
+
+def relay(path, env):
+    """Serve the model proxy on a socket here, by running a pipe into its container for each call."""
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(path)
+    server.listen(32)
+
+    def serve():
+        while True:
+            client, _ = server.accept()
+            with client:
+                subprocess.Popen(["docker", "exec", "-i", PROXY, "/opt/nuthouse/bridge", "-", PORT],
+                                 stdin=client, stdout=client, stderr=subprocess.DEVNULL, env=env,
+                                 start_new_session=True)
+
+    threading.Thread(target=serve, daemon=True).start()
+
+
 # The proxy: the one container with the logins. It serves its API as a socket on a volume.
 
 def proxy_running():
+    """Whether the proxy runs, with this version's bridge."""
     found = inspect("container", PROXY)
-    return bool(found and found["State"]["Running"])
+    return bool(found and found["State"]["Running"]
+                and (found["Config"].get("Labels") or {}).get("nuthouse.bridge") == bridge_image())
 
 
 def start_proxy(name):
@@ -248,7 +350,8 @@ def start_proxy(name):
     # A new volume belongs to root. The proxy's user has to create a socket there.
     docker("run", "--rm", "--network", "none", "--user", "0", "--entrypoint", "chown",
            "-v", f"{SOCKETS}:/run/nuthouse", joined, user, "/run/nuthouse")
-    docker("run", "-d", "--init", "--name", PROXY, "--restart", "unless-stopped",
+    docker("run", "-d", "--init", "--name", PROXY,
+           "--label", f"nuthouse.bridge={bridge_image()}", "--restart", "unless-stopped",
            "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
            "-v", f"{SOCKETS}:/run/nuthouse", "-v", f"{LOGINS}:{config.get('WorkingDir') or '/root'}",
            "--entrypoint", "/opt/nuthouse/bridge", joined, SOCKET, PORT,
@@ -381,7 +484,8 @@ def printable(text):
 def run(args):
     here = Project(Path.cwd())
     here.mounts()  # refuse an unsuitable folder before doing any work
-    prepare_docker(here.root)
+    vm = ProjectVM(here) if args.vm else None
+    prepare_docker(None if vm else here.root)
     agent = image(args.image)
     if standalone(args.image):
         joined = join(f"nuthouse-run-{here.key}", here.base(), args.image)
@@ -399,6 +503,14 @@ def run(args):
             start_proxy(args.proxy_image)
         except Problem as error:
             say(f"Models are unavailable: {error}")
+    if vm:
+        with vm.use(joined) as model:
+            return launch(args, here, agent, joined, command, model)
+    return launch(args, here, agent, joined, command, ["-v", f"{SOCKETS}:/run/nuthouse:ro"])
+
+
+def launch(args, here, agent, joined, command, model):
+    """Run the joined image on the project. The model argument mounts the proxy's socket."""
     # As you, so that files it makes are yours and it can write to the ones that you can.
     user = "0:0" if args.root else f"{os.getuid()}:{os.getgid()}"
     here.prepare(joined, user)
@@ -406,7 +518,7 @@ def run(args):
     if internet and not inspect("network", NETWORK):
         # Containers on this network can't talk to each other.
         docker("network", "create", "-o", "com.docker.network.bridge.enable_icc=false", NETWORK)
-    say(f"Sharing {here.root}. Internet is {'ON' if internet else 'off'} for this run")
+    say(f"Sharing {here.root}{' with its own VM' if args.vm else ''}. Internet is {'ON' if internet else 'off'} for this run")
     # The join takes the agent's files only, so pass on the settings its image came with.
     flags = [flag for value in agent["Config"].get("Env") or [] if not value.startswith("PATH=")
              for flag in ("-e", value)]
@@ -420,7 +532,7 @@ def run(args):
         "--label", f"nuthouse.project={here.root}", "--user", user,
         "--network", NETWORK if internet else "none",
         "--security-opt", "no-new-privileges", "--pids-limit", "4096",
-        "-v", f"{SOCKETS}:/run/nuthouse:ro", *here.mounts(),
+        *model, *here.mounts(),
         "-w", "/workspace", "-e", f"HOME={HOME}",
         "--entrypoint", "/opt/nuthouse/bridge", joined, PORT, SOCKET, *command])
 
@@ -444,6 +556,7 @@ def parse(argv):
     one.add_argument("--net", dest="internet", action="store_true", default=None,
                      help="allow internet access for this run")
     one.add_argument("--no-net", dest="internet", action="store_false", help="no internet for this run")
+    one.add_argument("--vm", action="store_true", help="give this project a VM of its own, with Colima")
     one.add_argument("--root", action="store_true", help="run as root, to install packages for this run")
     one.add_argument("-e", "--env", action="append", default=[], metavar="NAME[=VALUE]")
     one.add_argument("--memory", help="for example 4g")

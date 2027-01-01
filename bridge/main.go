@@ -1,5 +1,7 @@
 // bridge LISTEN DIAL COMMAND... forwards connections from LISTEN to DIAL in the background,
 // then becomes COMMAND. An address is a Unix socket path or a loopback host:port.
+//
+// bridge - DIAL connects standard input and output to DIAL, for one connection.
 package main
 
 import (
@@ -52,6 +54,16 @@ func serve(listener net.Listener, dial string) {
 
 func main() {
 	listen, dial := os.Args[1], os.Args[2]
+	if listen == "-" {
+		upstream, err := net.Dial(network(dial), dial)
+		check(err)
+		go func() {
+			io.Copy(upstream, os.Stdin)
+			upstream.(half).CloseWrite()
+		}()
+		io.Copy(os.Stdout, upstream)
+		return
+	}
 	if len(os.Args) == 3 { // the background half, which inherits the listener
 		listener, err := net.FileListener(os.NewFile(3, "listener"))
 		check(err)

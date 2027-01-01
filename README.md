@@ -49,6 +49,24 @@ VM can see. Each container still gets only the project you ran nuthouse in.
 
 Don't start Colima without `--mount`. It then shares your whole home folder, writable.
 
+## A VM for one project
+
+    nuthouse --vm akern:dev
+
+This gives the project its own Colima VM, for code that you distrust. An agent that broke out
+of its container would reach only this project, not the others or the logins. Model requests
+still go through the shared proxy, which runs in the main VM.
+
+* The first run is slow. It creates the VM and copies the image in. Later runs start the VM,
+  and copy the image again only when it has changed.
+* It takes up to 4 CPUs and 4 GB of memory while it runs, besides the main VM. It stops when
+  the last run ends.
+* It needs its own disk space for Linux and the image. Agent settings are also separate from
+  runs without `--vm`.
+
+`colima list` shows these VMs as `nut-...`. To remove one, with its image and agent settings but
+not your project, run `colima delete --profile NAME --data`.
+
 ## Your files
 
 The agent works on the project folder itself, at `/workspace`, as your user. You see
@@ -119,7 +137,7 @@ if a project still has one. To copy it out:
 ## Limits
 
 * Containers share one kernel, so a kernel exploit could reach other projects and
-  the logins. For code you distrust, use a separate Colima profile.
+  the logins. For code you distrust, use `--vm`.
 * Any process in a project can use your subscription while it runs.
 * The proxy has normal internet access. `nuthouse-vm` limits it to five hosts.
 
