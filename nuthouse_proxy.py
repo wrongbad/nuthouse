@@ -68,7 +68,7 @@ def verify(path, digest):
             raise ValueError(f"checksum mismatch: {path}")
 
 
-def seed(path, package, cfg, root=None, fresh=False, cli=None):
+def seed(path, package, cfg, root=None, fresh=False):
     import nuthouse
     payload = Path(transport.__file__).read_text()
     argv = ["python3", "-I", "-c", payload, json.dumps(dict(cfg, revision=REV))]
@@ -83,8 +83,6 @@ def seed(path, package, cfg, root=None, fresh=False, cli=None):
         nuthouse.make_seed(path, root, argv, fresh)
     with tarfile.open(path, "a") as tar:
         tar.add(package, arcname="runtime.tar.gz", recursive=False)
-        if cli:
-            tar.add(cli, arcname="claude.tar.gz", recursive=False)
 
 
 # ChatGPT and its device login, then the Claude API and its sign-in.
@@ -173,10 +171,8 @@ def supervise(folder):
                             dict(cpus=2, memory_mib=2048))
         state = dict(secret=secrets.token_hex(32), claude=CLAUDE)
         configure(folder, state, cmd)
-        arch = nuthouse.architecture()
-        seed(request, runtime(home, arch), dict(
-            role="provider", secret=state["secret"], egress=state["egress"], claude=CLAUDE),
-            cli=claude(home, arch))
+        seed(request, runtime(home, nuthouse.architecture()), dict(
+            role="provider", secret=state["secret"], egress=state["egress"], claude=CLAUDE))
         state_file = folder / "state.json"
         state_file.write_text(json.dumps(state))
         try:
@@ -205,6 +201,24 @@ def admin(state, action):
             # Only the Claude CLI asks for input, the code its sign-in page shows.
             return converse(sock, action, action == "login claude")
         return transport.read_line(sock)
+
+
+def install_claude(home, state):
+    """Give the running proxy VM the Claude CLI, unless its disk has it already."""
+    import nuthouse
+    if admin(state, "has claude") == b"yes":
+        return
+    package = claude(home, nuthouse.architecture())
+    print("Installing Claude CLI in the proxy VM...", file=sys.stderr)
+    address = state["admin"]
+    with transport.connect(tuple(address) if isinstance(address, list) else address) as sock, \
+            package.open("rb") as src:
+        sock.settimeout(120)
+        sock.sendall(f"{state['secret']}\ninstall claude\n{package.stat().st_size}\n".encode())
+        while chunk := src.read(1 << 20):
+            sock.sendall(chunk)
+        if transport.read_line(sock) != b"installed":
+            raise ValueError("could not install the Claude CLI in the proxy VM")
 
 
 def converse(sock, action, typed):
@@ -298,7 +312,6 @@ def manage(home, action):
                 raise ValueError(f"missing {binary}; run nuthouse --doctor")
             nuthouse.install_base(home / "base", nuthouse.architecture())
             runtime(home, nuthouse.architecture())
-            claude(home, nuthouse.architecture())
             print("Starting shared proxy VM...", file=sys.stderr)
             bootstrap = ("import sys;sys.path.insert(0,sys.argv[1]);"
                          "from nuthouse_proxy import supervise,Path;sys.exit(supervise(Path(sys.argv[2])))")
@@ -307,7 +320,7 @@ def manage(home, action):
                                           str(Path(__file__).resolve().parent), str(folder)],
                                          start_new_session=True, stdin=subprocess.DEVNULL,
                                          stdout=output, stderr=subprocess.STDOUT)
-        deadline = time.monotonic() + 180
+        deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             if child and child.poll() is not None:
                 break
@@ -317,6 +330,10 @@ def manage(home, action):
                     if state.get("claude") != CLAUDE:
                         raise ValueError("the running proxy is from another version; "
                                          "run nuthouse proxy restart, then log in")
+                # Once Claude is set up, a new version or disk gets its CLI again too.
+                if action == "login claude" or child and any(home.glob("claude-code-linux-*.tgz")):
+                    install_claude(home, state)
+                if action.startswith("login "):
                     admin(state, action)
                 elif action != "ensure":
                     print("Proxy ready")

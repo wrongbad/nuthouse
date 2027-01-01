@@ -66,8 +66,9 @@ ChatGPT and Claude accounts are supported here, not API keys.
 
 Claude needs a claude/ model, such as `model = "claude/opus"` in your settings.
 The default is a ChatGPT model. Requests run in Anthropic's own Claude CLI, pinned
-to version 2.1.352. The first proxy start downloads it, about 160 MB, from the npm
-registry. It is installed in the proxy VM only. Run `nuthouse proxy restart` after
+to version 2.1.352. The first `nuthouse proxy login claude` downloads it, about
+160 MB, from the npm registry and installs it in the proxy VM only. ChatGPT users
+never download it. Run `nuthouse proxy restart` after
 switching Claude accounts, or after signing in if a claude/ request failed first.
 
 After updating nuthouse, restart a running proxy with `nuthouse proxy restart`.

@@ -65,8 +65,7 @@ class ProxyTests(unittest.TestCase):
 
         with patch("platform.system", return_value="Darwin"), patch("shutil.which", return_value="vfkit"), \
                 patch("nuthouse.architecture", return_value="arm64"), patch.object(transport, "connect", dial), \
-                patch("nuthouse.install_base"), patch("nuthouse_proxy.runtime"), \
-                patch("nuthouse_proxy.claude"), patch("subprocess.Popen", launch):
+                patch("nuthouse.install_base"), patch("nuthouse_proxy.runtime"), patch("subprocess.Popen", launch):
             state = proxy.manage(self.home, "ensure")
             self.assertEqual(state, proxy.manage(self.home, "ensure"))
             self.assertEqual(len(starts), 1)
@@ -201,21 +200,28 @@ class ProxyTests(unittest.TestCase):
             with self.assertRaises(ConnectionError):
                 transport.converse(guest, ["sleep", "60"])
 
-    def test_guest_installs_only_what_is_missing(self):
-        def archive(path, name):
-            with tarfile.open(path, "w:gz") as tar:
-                info = tarfile.TarInfo(name)
-                tar.addfile(info, io.BytesIO())
-            return path
+    def install(self, size=None):
+        """Send a small archive to the guest side of the installer."""
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w:gz") as tar:
+            tar.addfile(tarfile.TarInfo("package/claude"), io.BytesIO())
+        host, guest = socket.socketpair()
+        with guest:
+            with host:
+                host.sendall(data.getvalue())
+            transport.receive(guest, size or len(data.getvalue()), self.home / "vm/claude-1")
 
-        seed = self.home / "seed"
-        proxy.seed(seed, archive(self.home / "r", "bin/akern"), {"role": "provider"},
-                   cli=archive(self.home / "c", "package/claude"))
-        real = tarfile.open
-        with patch("tarfile.open", lambda name=None, *args, **kw: real(
-                seed if name == "/dev/vdb" else name, *args, **kw)):
-            transport.unpack({"claude.tar.gz": self.home / "vm/claude-1"})
-            self.assertTrue((self.home / "vm/claude-1/package/claude").exists())
-            self.assertEqual(len(list((self.home / "vm").iterdir())), 1)
-            with self.assertRaisesRegex(RuntimeError, "other"):
-                transport.unpack({"other": self.home / "vm/other"})
+    def test_guest_install(self):
+        self.install()
+        self.assertTrue((self.home / "vm/claude-1/package/claude").exists())
+        self.assertEqual(len(list((self.home / "vm").iterdir())), 1)
+
+    def test_interrupted_guest_install_leaves_nothing(self):
+        with self.assertRaises(ConnectionError):
+            self.install(size=1 << 20)
+        self.assertFalse((self.home / "vm/claude-1").exists())
+
+    def test_claude_downloads_only_when_missing(self):
+        with patch.object(proxy, "admin", return_value=b"yes"), patch.object(proxy, "claude") as download:
+            proxy.install_claude(self.home, {})
+            download.assert_not_called()

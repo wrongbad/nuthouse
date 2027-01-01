@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 
 
@@ -112,6 +113,8 @@ def converse(client, command):
 
 
 def provider(cfg):
+    cli = Path.home() / ".nuthouse" / f"claude-{cfg['claude']}"
+    os.environ["PATH"] = f"{cli / 'package'}:{os.environ['PATH']}"  # installed on first login
     listen(("127.0.0.1", 8378), lambda c: forward(c, (2, cfg["egress"])))
     os.environ.update(HTTPS_PROXY="http://127.0.0.1:8378", NO_PROXY="localhost,127.0.0.1",
                       DISABLE_UPDATES="1", DISABLE_TELEMETRY="1", DISABLE_ERROR_REPORTING="1")
@@ -130,12 +133,22 @@ def provider(cfg):
         elif action == b"stop":
             client.sendall(b"stopping\n")
             done.set()
+        elif action == b"has claude":
+            client.sendall(b"yes\n" if cli.is_dir() else b"no\n")
+        elif action == b"install claude":
+            size = int(read_line(client))
+            client.settimeout(60)
+            with management:
+                if not cli.is_dir():
+                    receive(client, size, cli)
+                client.sendall(b"installed\n")
         elif action in (b"login chatgpt", b"login claude", b"status"):
             client.settimeout(None)
             verb, *names = action.decode().split()
             with management:
-                codes = [converse(client, ["akern-proxy", verb, name])
-                         for name in names or ("chatgpt", "claude")]
+                if not names:
+                    names = ["chatgpt", "claude"] if cli.is_dir() else ["chatgpt"]
+                codes = [converse(client, ["akern-proxy", verb, name]) for name in names]
                 # Status is good when either account is signed in.
                 client.sendall(f"\nexit {min(map(abs, codes))}\n".encode())
 
@@ -154,38 +167,43 @@ def provider(cfg):
                 service.wait()
 
 
-def unpack(missing):
-    """Install archives from the request disk, each complete or not at all."""
-    if not missing:
-        return
-    with tarfile.open("/dev/vdb", "r|") as request:
-        for item in request:
-            target = missing.pop(item.name, None)
-            if target:
-                stage = target.with_name(target.name + ".tmp")
-                if stage.exists():
-                    shutil.rmtree(stage)
-                stage.mkdir(parents=True)
-                with tarfile.open(fileobj=request.extractfile(item), mode="r|gz") as archive:
-                    archive.extractall(stage, filter="data")
-                stage.rename(target)
-            if not missing:
-                return
-    raise RuntimeError(f"missing {', '.join(missing)}")
+def unpack(archive, target):
+    """Extract a stream, complete or not at all."""
+    stage = target.with_name(target.name + ".tmp")
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir(parents=True)
+    with tarfile.open(fileobj=archive, mode="r|gz") as source:
+        source.extractall(stage, filter="data")
+    stage.rename(target)
+
+
+def receive(client, size, target):
+    """Install an archive of a known size sent by the host."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryFile(dir=target.parent) as archive:
+        while size:
+            data = client.recv(min(size, 1 << 20))
+            if not data:
+                raise ConnectionError("incomplete archive")
+            archive.write(data)
+            size -= len(data)
+        archive.seek(0)
+        unpack(archive, target)
 
 
 def main():
     cfg = json.loads(sys.argv[1])
-    home = Path.home() / ".nuthouse"
-    root = home / cfg["revision"]
-    wanted = {"runtime.tar.gz": root}
-    path = [root / "bin"]
-    if "claude" in cfg:
-        cli = home / f"claude-{cfg['claude']}"
-        wanted["claude.tar.gz"] = cli
-        path.append(cli / "package")
-    unpack({name: target for name, target in wanted.items() if not target.is_dir()})
-    os.environ["PATH"] = ":".join([*map(str, path), os.environ["PATH"]])
+    root = Path.home() / ".nuthouse" / cfg["revision"]
+    if not root.is_dir():
+        with tarfile.open("/dev/vdb", "r|") as request:
+            for item in request:
+                if item.name == "runtime.tar.gz":
+                    unpack(request.extractfile(item), root)
+                    break
+            else:
+                raise RuntimeError("missing runtime")
+    os.environ["PATH"] = str(root / "bin") + ":" + os.environ["PATH"]
     if cfg["role"] == "provider":
         provider(cfg)
         return
