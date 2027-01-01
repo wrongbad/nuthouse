@@ -12,9 +12,9 @@ import threading
 import unittest
 from unittest.mock import patch
 
-import akbox
-import akbox_guest as transport
-import akbox_proxy as proxy
+import nuthouse
+import nuthouse_guest as transport
+import nuthouse_proxy as proxy
 
 
 class ProxyTests(unittest.TestCase):
@@ -63,8 +63,8 @@ class ProxyTests(unittest.TestCase):
             return None
 
         with patch("platform.system", return_value="Darwin"), patch("shutil.which", return_value="vfkit"), \
-                patch("akbox.architecture", return_value="arm64"), patch.object(transport, "connect", dial), \
-                patch("akbox.install_base"), patch("akbox_proxy.runtime"), patch("subprocess.Popen", launch):
+                patch("nuthouse.architecture", return_value="arm64"), patch.object(transport, "connect", dial), \
+                patch("nuthouse.install_base"), patch("nuthouse_proxy.runtime"), patch("subprocess.Popen", launch):
             state = proxy.manage(self.home, "ensure")
             self.assertEqual(state, proxy.manage(self.home, "ensure"))
             self.assertEqual(len(starts), 1)
@@ -89,7 +89,7 @@ class ProxyTests(unittest.TestCase):
         package = self.home / "tools"
         package.write_bytes(b"fake")
         path = self.home / "seed"
-        with patch("akbox.make_seed", side_effect=AssertionError("project export")):
+        with patch("nuthouse.make_seed", side_effect=AssertionError("project export")):
             proxy.seed(path, package, {"role": "provider"})
         with tarfile.open(path) as tar:
             self.assertEqual(tar.getnames(), ["argv.json", "source.tar", "runtime.tar.gz"])
@@ -122,10 +122,10 @@ class ProxyTests(unittest.TestCase):
             self.assertFalse(worker.is_alive())
 
     def test_status_does_not_install(self):
-        with patch.dict(os.environ, AKBOX_HOME=str(self.home)), \
-                patch.object(sys, "argv", ["akbox", "proxy", "status"]), \
-                patch("akbox.install_base") as install, contextlib.redirect_stdout(None):
-            self.assertEqual(akbox.run(), 0)
+        with patch.dict(os.environ, NUTHOUSE_HOME=str(self.home)), \
+                patch.object(sys, "argv", ["nuthouse", "proxy", "status"]), \
+                patch("nuthouse.install_base") as install, contextlib.redirect_stdout(None):
+            self.assertEqual(nuthouse.run(), 0)
             install.assert_not_called()
 
     def test_mac_ports(self):

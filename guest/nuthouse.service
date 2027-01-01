@@ -1,5 +1,5 @@
 [Unit]
-Description=Interactive akbox session
+Description=Interactive nuthouse session
 After=local-fs.target systemd-udev-trigger.service
 Conflicts=getty.target
 Before=getty.target

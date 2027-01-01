@@ -3,14 +3,13 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "akern-sandbox"
+name = "nuthouse"
 version = "0.1.0a2"
 requires-python = ">=3.11"
 description = "Per-project Linux VM launcher for akern"
 
 [project.scripts]
-akbox = "akbox:main"
-akern-sandbox = "akbox:main"
+nuthouse = "nuthouse:main"
 
 [tool.setuptools]
-py-modules = ["akbox", "akbox_proxy", "akbox_guest"]
+py-modules = ["nuthouse", "nuthouse_proxy", "nuthouse_guest"]

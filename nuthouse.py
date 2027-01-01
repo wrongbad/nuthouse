@@ -1,5 +1,5 @@
 """Host launcher. Project content is data, never a host command."""
-import akbox_proxy as proxy
+import nuthouse_proxy as proxy
 import argparse
 import fcntl
 import hashlib
@@ -26,7 +26,7 @@ def project(path):
 def config_paths(key):
     xdg = os.getenv("XDG_CONFIG_HOME")
     directory = (Path(xdg) if xdg and Path(xdg).is_absolute()
-                 else Path.home() / ".config") / "akbox"
+                 else Path.home() / ".config") / "nuthouse"
     return directory / "config.toml", directory / "projects" / f"{key}.toml"
 
 
@@ -34,7 +34,7 @@ def init_config(path, label):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         with path.open("x", encoding="utf-8") as stream:
-            stream.write(f"""# Personal akbox settings for {ascii(label)}
+            stream.write(f"""# Personal nuthouse settings for {ascii(label)}
 # Uncomment individual overrides. Commands run inside the Linux guest.
 # command = ["bash", "-i"]
 # model = "chatgpt/gpt-5.5"
@@ -205,8 +205,8 @@ def install_base(base, arch):
             if all((base / f).is_file() for f in BASE_FILES):
                 return
             raise ValueError(f"refusing to overwrite partial base at {base}. "
-                             "Move it aside and retry akbox --install-base.")
-        url = ("https://github.com/wrongbad/akern-sandbox/releases/download/"
+                             "Move it aside and retry nuthouse --install-base.")
+        url = ("https://github.com/wrongbad/nuthouse/releases/download/"
                f"base-{BASE_REV}/base-{arch}.tar.gz")
         print(f"Downloading Debian 13 {arch} guest image (first use)...", file=sys.stderr)
         digest = hashlib.sha256()
@@ -230,8 +230,8 @@ def install_base(base, arch):
 
 def setup_report(base, binary, arch, missing):
     if not missing:
-        return f"akbox: found {binary} and the guest image in {base}. Boot not tested."
-    lines = ["akbox: VM setup incomplete. No VM started."]
+        return f"nuthouse: found {binary} and the guest image in {base}. Boot not tested."
+    lines = ["nuthouse: VM setup incomplete. No VM started."]
     if binary in missing:
         if binary == "vfkit":
             lines += ["", "Install vfkit on this Mac (requires Homebrew, https://brew.sh):",
@@ -249,16 +249,16 @@ def setup_report(base, binary, arch, missing):
     if absent:
         lines += ["", f"Missing in {base}: {', '.join(absent)}",
                   "Install the Debian 13 guest image directly on this host:",
-                  "  akbox --install-base",
-                  "Or run akbox normally to download it on first use."]
+                  "  nuthouse --install-base",
+                  "Or run nuthouse normally to download it on first use."]
     lines += ["", "Verify setup, then start a shell from your Git checkout:",
-              "  akbox --doctor && akbox bash -i"]
+              "  nuthouse --doctor && nuthouse bash -i"]
     return "\n".join(lines)
 
 
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.epilog = "akbox proxy {start,stop,restart,status,login chatgpt}"
+    parser.epilog = "nuthouse proxy {start,stop,restart,status,login chatgpt}"
     parser.add_argument("--offline", action="store_true", help="plain VM without proxy or runtime injection")
     parser.add_argument("--plan", action="store_true", help="print plan without booting")
     parser.add_argument("--doctor", action="store_true", help="check prerequisites and show setup commands")
@@ -275,7 +275,7 @@ def run():
     args = parser.parse_args()
     if args.json and not args.doctor:
         parser.error("--json requires --doctor")
-    home = Path(os.getenv("AKBOX_HOME", Path.home() / ".local/share/akbox")).resolve()
+    home = Path(os.getenv("NUTHOUSE_HOME", Path.home() / ".local/share/nuthouse")).resolve()
     base = home / "base"
     if args.install_base:
         if args.plan or args.doctor or args.config_path or args.init_config or args.argv:
@@ -358,7 +358,7 @@ def main():
     try:
         return run()
     except (OSError, ValueError, EOFError, tarfile.TarError, http.client.HTTPException, subprocess.CalledProcessError) as e:
-        print(f"akbox: {e}", file=sys.stderr)
+        print(f"nuthouse: {e}", file=sys.stderr)
         return 1
 
 

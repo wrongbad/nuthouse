@@ -9,9 +9,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import akbox
+import nuthouse
 
-CLI = Path(akbox.__file__)
+CLI = Path(nuthouse.__file__)
 GUEST = CLI.parent / "guest/start.py"
 
 
@@ -23,8 +23,8 @@ class Tests(unittest.TestCase):
         self.home = self.root / "home"
         self.home.mkdir()
         self.config = self.root / "config"
-        self.env = dict(os.environ, AKBOX_HOME=str(self.home), XDG_CONFIG_HOME=str(self.config))
-        self.personal = self.config / "akbox/config.toml"
+        self.env = dict(os.environ, NUTHOUSE_HOME=str(self.home), XDG_CONFIG_HOME=str(self.config))
+        self.personal = self.config / "nuthouse/config.toml"
         self.personal.parent.mkdir(parents=True)
 
     def plan(self, *args):
@@ -46,7 +46,7 @@ class Tests(unittest.TestCase):
 
     def test_backends(self):
         for system, arch in [("Linux", "aarch64"), ("Linux", "x86_64"), ("Darwin", "arm64")]:
-            cmd = akbox.command(system, arch, self.home, "disk", "seed",
+            cmd = nuthouse.command(system, arch, self.home, "disk", "seed",
                                 dict(cpus=2, memory_mib=1024))
             self.assertNotIn("virtio-net", str(cmd))
             self.assertNotIn("virtio-fs", str(cmd))
@@ -57,7 +57,7 @@ class Tests(unittest.TestCase):
         src = self.root / "src"
         src.write_bytes(b"test")
         dst = self.root / "dest"
-        akbox.clone(src, dst, 4096, "Linux")
+        nuthouse.clone(src, dst, 4096, "Linux")
         self.assertEqual(dst.stat().st_size, 4096)
         dst.write_bytes(b"changed")
         self.assertEqual(src.read_bytes(), b"test")
@@ -76,7 +76,7 @@ class Tests(unittest.TestCase):
         seed = self.root / "seed"
         runner = GUEST.read_text().replace('"/dev/vdb"', repr(str(seed)))
         for first in (True, False):
-            akbox.make_seed(seed, self.root, ["echo", "hello; echo world"], first)
+            nuthouse.make_seed(seed, self.root, ["echo", "hello; echo world"], first)
             result = subprocess.check_output([sys.executable, "-c", runner],
                                              env=dict(os.environ, HOME=str(self.home)))
             self.assertEqual(result, b"hello; echo world\n")
@@ -89,11 +89,11 @@ class Tests(unittest.TestCase):
     def test_mac_setup(self):
         base = self.home / "base path"
         missing = [str(base / f) for f in ("kernel", "initrd", "root.raw")]
-        report = akbox.setup_report(base, "vfkit", "arm64", missing + ["vfkit"])
+        report = nuthouse.setup_report(base, "vfkit", "arm64", missing + ["vfkit"])
         self.assertIn("brew install vfkit", report)
-        self.assertIn("akbox --install-base", report)
+        self.assertIn("nuthouse --install-base", report)
         self.assertNotIn("BUILDER", report)
-        self.assertNotIn("brew install", akbox.setup_report(base, "vfkit", "arm64", missing))
+        self.assertNotIn("brew install", nuthouse.setup_report(base, "vfkit", "arm64", missing))
 
     def test_doctor_and_launch(self):
         def cli(*args):
@@ -105,21 +105,21 @@ class Tests(unittest.TestCase):
         self.assertEqual(doctor.returncode, 1)
         self.assertEqual(launch.returncode, 1)
         self.assertEqual(doctor.stdout, launch.stderr)
-        self.assertIn("akbox --doctor && akbox bash -i", launch.stderr)
+        self.assertIn("nuthouse --doctor && nuthouse bash -i", launch.stderr)
         machine = cli("--doctor", "--json")
         self.assertEqual(machine.returncode, 1)
         self.assertTrue(json.loads(machine.stdout)["missing"])
         self.assertFalse(list(self.home.iterdir()))
 
     def test_linux_setup(self):
-        report = akbox.setup_report(self.home, "qemu-system-aarch64", "aarch64",
+        report = nuthouse.setup_report(self.home, "qemu-system-aarch64", "aarch64",
                                     ["qemu-system-aarch64", "/dev/kvm"])
         self.assertIn("sudo apt install qemu-system-arm", report)
         self.assertIn("ls -l /dev/kvm", report)
         self.assertNotIn("build.sh", report)
 
     def test_checkout_cannot_choose_settings(self):
-        (self.root / ".akbox.toml").write_text('command=["untrusted"]\n[vm]\ncpus=15')
+        (self.root / ".nuthouse.toml").write_text('command=["untrusted"]\n[vm]\ncpus=15')
         result = json.loads(self.plan().stdout)
         self.assertEqual(result["guest"], ["bash", "-i"])
         self.assertEqual(result["vm"]["cpus"], 2)
@@ -149,7 +149,7 @@ class Tests(unittest.TestCase):
             self.personal.write_text("command=" + value)
             self.assertNotEqual(self.plan().returncode, 0)
 
-    def image(self, names=akbox.BASE_FILES):
+    def image(self, names=nuthouse.BASE_FILES):
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tar:
             for name in names:
@@ -161,13 +161,13 @@ class Tests(unittest.TestCase):
     def test_install_once(self):
         data = self.image()
         base = self.home / "base"
-        with patch.dict(akbox.BASE_DIGEST, arm64=hashlib.sha256(data).hexdigest()), \
+        with patch.dict(nuthouse.BASE_DIGEST, arm64=hashlib.sha256(data).hexdigest()), \
                 patch("urllib.request.urlopen", return_value=io.BytesIO(data)) as fetch:
-            akbox.install_base(base, "arm64")
-            akbox.install_base(base, "arm64")
+            nuthouse.install_base(base, "arm64")
+            nuthouse.install_base(base, "arm64")
             self.assertEqual(fetch.call_count, 1)
             self.assertIn("base-arm64.tar.gz", fetch.call_args.args[0])
-        for name in akbox.BASE_FILES:
+        for name in nuthouse.BASE_FILES:
             self.assertEqual((base / name).read_bytes(), b"data")
             self.assertEqual((base / name).stat().st_mode & 0o777, 0o444)
 
@@ -175,13 +175,13 @@ class Tests(unittest.TestCase):
         base = self.home / "base"
         with patch("urllib.request.urlopen", return_value=io.BytesIO(b"corrupt")):
             with self.assertRaisesRegex(ValueError, "checksum"):
-                akbox.install_base(base, "amd64")
+                nuthouse.install_base(base, "amd64")
         for names in (["kernel"], ["../escape"], ["initrd", "initrd"]):
             data = self.image(names)
-            with patch.dict(akbox.BASE_DIGEST, amd64=hashlib.sha256(data).hexdigest()), \
+            with patch.dict(nuthouse.BASE_DIGEST, amd64=hashlib.sha256(data).hexdigest()), \
                     patch("urllib.request.urlopen", return_value=io.BytesIO(data)):
                 with self.assertRaises(ValueError):
-                    akbox.install_base(base, "amd64")
+                    nuthouse.install_base(base, "amd64")
             self.assertFalse(base.exists())
 
     def test_preserve_partial_base(self):
@@ -189,7 +189,7 @@ class Tests(unittest.TestCase):
         base.mkdir()
         (base / "kernel").write_text("mine")
         with self.assertRaisesRegex(ValueError, "partial"):
-            akbox.install_base(base, "amd64")
+            nuthouse.install_base(base, "amd64")
         self.assertEqual((base / "kernel").read_text(), "mine")
 
     def test_rosetta(self):
@@ -197,18 +197,18 @@ class Tests(unittest.TestCase):
                 patch("platform.machine", return_value="x86_64"), \
                 patch("subprocess.run") as probe:
             probe.return_value.stdout = "1\n"
-            self.assertEqual(akbox.architecture(), "arm64")
+            self.assertEqual(nuthouse.architecture(), "arm64")
             probe.return_value.stdout = "0\n"
-            self.assertEqual(akbox.architecture(), "amd64")
+            self.assertEqual(nuthouse.architecture(), "amd64")
 
     def test_first_launch_installs_without_guest(self):
-        with patch.dict(os.environ, self.env), patch.object(sys, "argv", ["akbox", "--offline"]), \
+        with patch.dict(os.environ, self.env), patch.object(sys, "argv", ["nuthouse", "--offline"]), \
                 patch("platform.system", return_value="Darwin"), \
                 patch("platform.machine", return_value="arm64"), \
                 patch("shutil.which", return_value="/opt/homebrew/bin/vfkit"), \
-                patch("akbox.install_base") as install, patch("akbox.make_seed"), \
-                patch("akbox.clone"), patch("subprocess.run") as launch:
+                patch("nuthouse.install_base") as install, patch("nuthouse.make_seed"), \
+                patch("nuthouse.clone"), patch("subprocess.run") as launch:
             launch.return_value.returncode = 0
-            self.assertEqual(akbox.run(), 0)
+            self.assertEqual(nuthouse.run(), 0)
             install.assert_called_once_with(self.home.resolve() / "base", "arm64")
             self.assertEqual(launch.call_args.args[0][0], "vfkit")

@@ -21,30 +21,30 @@ jobs:
           pkg=qemu-system-x86
           if [ "$(uname -m)" = aarch64 ]; then pkg=qemu-system-arm; fi
           sudo apt-get install --no-install-recommends -y "$pkg"
-      - run: python3 akbox.py --install-base
+      - run: python3 nuthouse.py --install-base
       - name: Exercise the guest with software CPU emulation
         run: |
           python3 - <<'PY'
           import platform, subprocess, tempfile
           from pathlib import Path
-          import akbox, akbox_proxy as proxy
-          base = Path.home() / ".local/share/akbox/base"
+          import nuthouse, nuthouse_proxy as proxy
+          base = Path.home() / ".local/share/nuthouse/base"
           with tempfile.TemporaryDirectory() as tmp:
               disk, seed = Path(tmp)/"disk.raw", Path(tmp)/"request.raw"
-              akbox.clone(base/"root.raw", disk, 5 << 30, "Linux")
-              cmd = akbox.command("Linux", platform.machine(), base, disk, seed, dict(cpus=2, memory_mib=1024))
+              nuthouse.clone(base/"root.raw", disk, 5 << 30, "Linux")
+              cmd = nuthouse.command("Linux", platform.machine(), base, disk, seed, dict(cpus=2, memory_mib=1024))
               cmd[cmd.index("kvm")] = "tcg"
               cmd[cmd.index("host")] = "max"
-              runtime = proxy.runtime(base.parent, akbox.architecture())
+              runtime = proxy.runtime(base.parent, nuthouse.architecture())
               for first in (True, False):
-                  check = "test -f akbox.py && touch saved" if first else "test -f saved"
-                  check += " && akern --help && akern-proxy --help && echo AKBOX_BOOT_OK"
+                  check = "test -f nuthouse.py && touch saved" if first else "test -f saved"
+                  check += " && akern --help && akern-proxy --help && echo NUTHOUSE_BOOT_OK"
                   proxy.seed(seed, runtime, dict(role="project", argv=["sh","-c",check],
                              port=8377, prefix="", model="chatgpt/test"), Path.cwd(), first)
                   with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
                       for line in proc.stdout:
                           print(line.decode(errors="replace"), end="", flush=True)
-                          if b"AKBOX_BOOT_OK" in line:
+                          if b"NUTHOUSE_BOOT_OK" in line:
                               break
                       else:
                           raise RuntimeError("guest command did not complete")
@@ -59,14 +59,14 @@ jobs:
             exit 0
           fi
           sudo chown "$USER" /dev/kvm /dev/vhost-vsock
-          trap 'cat ~/.local/share/akbox/proxy/daemon.log || true' EXIT
-          python3 akbox.py proxy start
-          python3 akbox.py proxy start
-          python3 akbox.py bash -c 'python3 -c "import urllib.request,urllib.error
+          trap 'cat ~/.local/share/nuthouse/proxy/daemon.log || true' EXIT
+          python3 nuthouse.py proxy start
+          python3 nuthouse.py proxy start
+          python3 nuthouse.py bash -c 'python3 -c "import urllib.request,urllib.error
           try:
               urllib.request.urlopen(\"http://127.0.0.1:8377/v1/responses\")
           except urllib.error.HTTPError as e:
               assert e.code == 405
               print(\"PROXY_CONNECTED\")"' | tee /tmp/output
           grep -q PROXY_CONNECTED /tmp/output
-          python3 akbox.py proxy stop
+          python3 nuthouse.py proxy stop

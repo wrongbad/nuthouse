@@ -1,4 +1,4 @@
-"""One explicitly stopped provider VM per AKBOX_HOME."""
+"""One explicitly stopped provider VM per NUTHOUSE_HOME."""
 import fcntl
 import hashlib
 import io
@@ -16,7 +16,7 @@ import tempfile
 import time
 import urllib.request
 
-import akbox_guest as transport
+import nuthouse_guest as transport
 
 REV = "1a545368d8168290022607b420cf86c3062a1810"
 DIGEST = {
@@ -29,7 +29,7 @@ def runtime(home, arch):
     target = home / f"runtime-{arch}-{REV}.tar.gz"
     if not target.exists():
         print("Downloading pinned akern runtime...", file=sys.stderr)
-        url = f"https://github.com/wrongbad/akern-sandbox/releases/download/runtime-{REV}/runtime-{arch}.tar.gz"
+        url = f"https://github.com/wrongbad/nuthouse/releases/download/runtime-{REV}/runtime-{arch}.tar.gz"
         with tempfile.TemporaryDirectory(dir=home) as tmp:
             download = Path(tmp) / "runtime"
             with urllib.request.urlopen(url, timeout=90) as response, download.open("wb") as out:
@@ -51,7 +51,7 @@ def verify(path, arch):
 
 
 def seed(path, package, cfg, root=None, fresh=False):
-    import akbox
+    import nuthouse
     payload = Path(transport.__file__).read_text()
     argv = ["python3", "-I", "-c", payload, json.dumps(dict(cfg, revision=REV))]
     if root is None:
@@ -62,7 +62,7 @@ def seed(path, package, cfg, root=None, fresh=False):
                 info.size = len(data)
                 tar.addfile(info, io.BytesIO(data))
     else:
-        akbox.make_seed(path, root, argv, fresh)
+        nuthouse.make_seed(path, root, argv, fresh)
     with tarfile.open(path, "a") as tar:
         tar.add(package, arcname="runtime.tar.gz", recursive=False)
 
@@ -90,7 +90,7 @@ def egress(client):
 
 def device(port, path, direction="listen"):
     if len(os.fsencode(path)) >= 104 or any(c in str(path) for c in ',\n"'):
-        raise ValueError("use a shorter AKBOX_HOME without commas or quotes")
+        raise ValueError("use a shorter NUTHOUSE_HOME without commas or quotes")
     return ["--device", f"virtio-vsock,port={port},socketURL={path},{direction}"]
 
 
@@ -135,7 +135,7 @@ def configure(folder, state, cmd):
 
 
 def supervise(folder):
-    import akbox
+    import nuthouse
     home = folder.parent
     disk, request = folder / "provider.raw", folder / "request.raw"
     base = home / "base"
@@ -143,12 +143,12 @@ def supervise(folder):
     with (folder / "running").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not disk.exists():
-            akbox.clone(base / "root.raw", disk, 8 << 30, system)
-        cmd = akbox.command(system, platform.machine(), base, disk, request,
+            nuthouse.clone(base / "root.raw", disk, 8 << 30, system)
+        cmd = nuthouse.command(system, platform.machine(), base, disk, request,
                             dict(cpus=2, memory_mib=1024))
         state = dict(secret=secrets.token_hex(32))
         configure(folder, state, cmd)
-        seed(request, runtime(home, akbox.architecture()), dict(
+        seed(request, runtime(home, nuthouse.architecture()), dict(
             role="provider", secret=state["secret"], egress=state["egress"]))
         state_file = folder / "state.json"
         state_file.write_text(json.dumps(state))
@@ -198,7 +198,7 @@ def ready(folder):
 
 
 def manage(home, action):
-    import akbox
+    import nuthouse
     folder = home / "proxy"
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     log = folder / "daemon.log"
@@ -234,12 +234,12 @@ def manage(home, action):
                 raise ValueError("proxy requires /dev/vhost-vsock access; use --offline for a plain VM")
             binary = "vfkit" if platform.system() == "Darwin" else "qemu-system-" + platform.machine()
             if not shutil.which(binary):
-                raise ValueError(f"missing {binary}; run akbox --doctor")
-            akbox.install_base(home / "base", akbox.architecture())
-            runtime(home, akbox.architecture())
+                raise ValueError(f"missing {binary}; run nuthouse --doctor")
+            nuthouse.install_base(home / "base", nuthouse.architecture())
+            runtime(home, nuthouse.architecture())
             print("Starting shared proxy VM...", file=sys.stderr)
             bootstrap = ("import sys;sys.path.insert(0,sys.argv[1]);"
-                         "from akbox_proxy import supervise,Path;sys.exit(supervise(Path(sys.argv[2])))")
+                         "from nuthouse_proxy import supervise,Path;sys.exit(supervise(Path(sys.argv[2])))")
             with log.open("wb") as output:
                 child = subprocess.Popen([sys.executable, "-I", "-c", bootstrap,
                                           str(Path(__file__).resolve().parent), str(folder)],
@@ -261,4 +261,4 @@ def manage(home, action):
 
 
 if __name__ == "__main__":
-    raise SystemExit("Use akbox proxy start")
+    raise SystemExit("Use nuthouse proxy start")

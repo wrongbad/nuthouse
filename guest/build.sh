@@ -13,9 +13,9 @@ chroot "$root" useradd -m -s /bin/bash dev
 chroot "$root" apt-get clean
 install -m755 launch "$root/opt/"
 install -m644 start.py "$root/opt/"
-install -m644 akbox.service "$root/etc/systemd/system/"
+install -m644 nuthouse.service "$root/etc/systemd/system/"
 systemctl --root="$root" mask getty.target serial-getty@.service
-systemctl --root="$root" enable akbox.service
+systemctl --root="$root" enable nuthouse.service
 printf 'virtio_pci\nvirtio_blk\nvirtio_console\n' >> "$root/etc/initramfs-tools/modules"
 chroot "$root" update-initramfs -u -k all
 cp "$root"/boot/initrd.img-* "$out/initrd"

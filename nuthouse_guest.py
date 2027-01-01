@@ -123,7 +123,7 @@ def provider(cfg):
 
 def main():
     cfg = json.loads(sys.argv[1])
-    root = Path.home() / ".akbox" / cfg["revision"]
+    root = Path.home() / ".nuthouse" / cfg["revision"]
     if not root.is_dir():
         stage = root.with_suffix(".tmp")
         if stage.exists():
