@@ -51,15 +51,37 @@ def fetch(target, digest, label, url):
         with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
             download = Path(tmp) / "download"
             with urllib.request.urlopen(url, timeout=90) as response, download.open("wb") as out:
-                while chunk := response.read(1024 * 1024):
+                total = int(response.headers.get("Content-Length") or 0)
+                report = progress(total)
+                while chunk := response.read(256 * 1024):
                     if out.tell() + len(chunk) > 512 << 20:
                         raise ValueError(f"{label} exceeds size limit")
                     out.write(chunk)
+                    report(out.tell())
             verify(download, digest)
             download.replace(target)
     else:
         verify(target, digest)
     return target
+
+
+def progress(total):
+    """Report bytes so far: one updating line on a terminal, else a line every 10 s."""
+    live = sys.stderr.isatty()
+    last = time.monotonic()
+
+    def report(done):
+        nonlocal last
+        now = time.monotonic()
+        finished = done == total
+        if not finished and now - last < (.2 if live else 10):
+            return
+        last = now
+        size = f"{done >> 20} of {total >> 20} MiB ({done * 100 // total}%)" if total else f"{done >> 20} MiB"
+        end = "\n" if finished or not live else ""
+        print(("\r" if live else "") + f"  {size}", end=end, file=sys.stderr, flush=True)
+
+    return report
 
 
 def verify(path, digest):
@@ -278,7 +300,11 @@ def manage(home, action):
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     log = folder / "daemon.log"
     with (folder / "operation").open("a") as operation:
-        fcntl.flock(operation, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(operation, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Waiting for another nuthouse proxy command to finish...", file=sys.stderr)
+            fcntl.flock(operation, fcntl.LOCK_EX)
         live = running(folder)
         if action == "status":
             if not live:
@@ -320,6 +346,8 @@ def manage(home, action):
                                           str(Path(__file__).resolve().parent), str(folder)],
                                          start_new_session=True, stdin=subprocess.DEVNULL,
                                          stdout=output, stderr=subprocess.STDOUT)
+        elif not ready(folder):
+            print("Waiting for the proxy VM to respond...", file=sys.stderr)
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             if child and child.poll() is not None:
@@ -334,6 +362,7 @@ def manage(home, action):
                 if action == "login claude" or child and any(home.glob("claude-code-linux-*.tgz")):
                     install_claude(home, state)
                 if action.startswith("login "):
+                    print("Starting sign-in...", file=sys.stderr)
                     admin(state, action)
                 elif action != "ensure":
                     print("Proxy ready")

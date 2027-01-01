@@ -1,5 +1,6 @@
 import contextlib
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -225,3 +226,29 @@ class ProxyTests(unittest.TestCase):
         with patch.object(proxy, "admin", return_value=b"yes"), patch.object(proxy, "claude") as download:
             proxy.install_claude(self.home, {})
             download.assert_not_called()
+
+    def test_download_progress(self):
+        data = os.urandom(600_000)
+        response = io.BytesIO(data)
+        response.headers = {"Content-Length": str(len(data))}
+        shown = io.StringIO()
+        shown.isatty = lambda: True
+        with patch("urllib.request.urlopen", return_value=response), contextlib.redirect_stderr(shown):
+            target = proxy.fetch(self.home / "file", hashlib.sha256(data).hexdigest(), "file", "https://x")
+        self.assertEqual(target.read_bytes(), data)
+        self.assertTrue(shown.getvalue().endswith("(100%)\n"))
+
+    def test_waiting_for_another_command_is_announced(self):
+        self.folder.mkdir()
+        shown = io.StringIO()
+        with (self.folder / "operation").open("a") as other, contextlib.redirect_stderr(shown), \
+                contextlib.redirect_stdout(None):
+            fcntl.flock(other, fcntl.LOCK_EX)
+            worker = threading.Thread(target=proxy.manage, args=(self.home, "status"), daemon=True)
+            worker.start()
+            worker.join(timeout=.5)
+            self.assertTrue(worker.is_alive())
+            fcntl.flock(other, fcntl.LOCK_UN)
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+        self.assertIn("Waiting for another", shown.getvalue())
