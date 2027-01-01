@@ -40,7 +40,7 @@ class ProxyTests(unittest.TestCase):
         def launch(*args, **kwargs):
             token = str(len(starts))
             requests = queue.Queue()
-            path = str(self.home / token)
+            path = str(self.folder / "admin.sock")
             channels[path] = requests
             lock = (self.folder / "running").open("a")
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -252,3 +252,23 @@ class ProxyTests(unittest.TestCase):
             worker.join(timeout=5)
             self.assertFalse(worker.is_alive())
         self.assertIn("Waiting for another", shown.getvalue())
+
+    def test_stop_after_data_folder_moved(self):
+        old, new = self.home / "old", self.home / "new"
+        (old / "proxy").mkdir(parents=True)
+        lock = (old / "proxy/running").open("a")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        seen = []
+
+        def guest(client):
+            seen.extend([transport.read_line(client), transport.read_line(client)])
+            client.sendall(b"stopping\n")
+            lock.close()
+
+        transport.listen(str(old / "proxy/admin.sock"), guest)
+        (old / "proxy/state.json").write_text(json.dumps(
+            dict(admin=str(old / "proxy/admin.sock"), secret="s")))
+        old.rename(new)
+        with contextlib.redirect_stdout(None):
+            proxy.manage(new, "stop")
+        self.assertEqual(seen, [b"s", b"stop"])

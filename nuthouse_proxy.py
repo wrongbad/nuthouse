@@ -284,9 +284,17 @@ def show(data):
     sys.stdout.flush()
 
 
+def load(folder):
+    state = json.loads((folder / "state.json").read_text())
+    if isinstance(state["admin"], str):
+        # The socket moves with the folder, even while its VM runs.
+        state["admin"] = str(folder / "admin.sock")
+    return state
+
+
 def ready(folder):
     try:
-        state = json.loads((folder / "state.json").read_text())
+        state = load(folder)
         if admin(state, "ping") == b"ready":
             return state
     except (OSError, json.JSONDecodeError):
@@ -318,8 +326,7 @@ def manage(home, action):
             return
         if action in ("stop", "restart"):
             if live:
-                state = json.loads((folder / "state.json").read_text())
-                admin(state, "stop")
+                admin(load(folder), "stop")
                 deadline = time.monotonic() + 40
                 while running(folder):
                     if time.monotonic() >= deadline:
@@ -368,7 +375,8 @@ def manage(home, action):
                     print("Proxy ready")
                 return state
             time.sleep(.3)
-        raise ValueError(f"proxy failed to become ready; see {log}")
+        hint = "" if child else "try nuthouse proxy restart, or "
+        raise ValueError(f"proxy failed to become ready; {hint}see {log}")
 
 
 if __name__ == "__main__":
