@@ -1,9 +1,12 @@
 """Run an agent image on a project, in a container that reaches models but not the internet."""
 import argparse
+import csv
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 
@@ -31,14 +34,6 @@ COPY --from=bridge /bridge /opt/nuthouse/bridge
 JOIN_AGENT = """\
 COPY --from=agent /opt/agent /opt/agent
 ENV PATH=/opt/agent/bin:$PATH
-"""
-# Images run as different users, so a changed image may need the files handed over.
-PREPARE = f"""\
-[ -z "$2" ] || tar -xf -
-owner=$(id -u "${{1%%:*}}" 2>/dev/null || echo "${{1%%:*}}")
-for folder in /workspace {HOME}; do
-    [ -z "$2" ] && [ "$(stat -c %u "$folder")" = "$owner" ] || chown -R "$1" "$folder"
-done
 """
 
 
@@ -72,7 +67,7 @@ def check_docker():
     except FileNotFoundError:
         raise Problem("the docker command is missing. On a Mac: brew install docker colima") from None
     except Problem as error:
-        raise Problem(f"{error}\nIs Docker running? With Colima: colima start --mount none") from None
+        raise Problem(f"{error}\nIs Docker running? With Colima: colima start") from None
 
 
 def build(tag, *args, **options):
@@ -187,67 +182,111 @@ class Project:
         self.key = hashlib.sha256(os.fsencode(self.root)).hexdigest()[:24]
         xdg = Path(os.getenv("XDG_CONFIG_HOME") or "~/.config").expanduser()
         self.file = xdg / "nuthouse" / "docker" / f"{self.key}.json"
-        self.workspace = f"nuthouse-{self.key}-workspace"
         self.home = f"nuthouse-{self.key}-home"
 
-    def internet(self):
-        return self.file.exists() and json.loads(self.file.read_text())["internet"]
+    def settings(self):
+        return json.loads(self.file.read_text()) if self.file.exists() else {}
 
-    def save_internet(self, on):
+    def save(self, **changes):
         self.file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.file.write_text(json.dumps(dict(project=str(self.root), internet=on)) + "\n")
+        self.file.write_text(json.dumps({"project": str(self.root), **self.settings(), **changes}) + "\n")
+
+    def internet(self):
+        return self.settings().get("internet", False)
 
     def base(self):
         """Build the project's own image, or the default one."""
         own = self.root / ".nuthouse" / "Dockerfile"
-        if own.is_file():
-            say("Building the project image from .nuthouse/Dockerfile...")
-            return build(f"nuthouse-project-{self.key}", "-f", str(own), str(self.root))
-        return build("nuthouse-default", str(HERE / "images/default"))
-
-    def prepare(self, joined, user):
-        """Create the project's volumes. The workspace starts as a copy of the last commit."""
-        snapshot, created = b"", []
-        try:
-            for volume in (self.home, self.workspace):
-                if not inspect("volume", volume):
-                    docker("volume", "create", "--label", f"nuthouse.project={self.root}", volume)
-                    created.append(volume)
-            if self.workspace in created:
-                if (self.root / ".git").exists():
-                    say(f"Copying the last commit of {self.root} into a new workspace...")
-                    done = subprocess.run(["git", "-C", str(self.root), "archive", "--format=tar",
-                                           "HEAD"], stdout=subprocess.PIPE)
-                    if done.returncode:
-                        raise Problem("could not read the last commit. Is there one yet?")
-                    snapshot = done.stdout
-                else:
-                    say(f"{self.root} is not a Git repository, so the workspace starts empty")
-            docker("run", "--rm", "-i", "--network", "none", "--user", "0", "--entrypoint", "sh",
-                   *self.mounts(), "-w", "/workspace", joined, "-ec", PREPARE,
-                   "sh", user, "unpack" if snapshot else "", input=snapshot, text=False)
-        except BaseException:
-            for volume in created:  # a half-made workspace must not look like a real one
-                docker("volume", "rm", volume)
-            raise
+        if not own.is_file():
+            return build("nuthouse-default", str(HERE / "images/default"))
+        # An agent can write this file, and a build has internet access even if the agent doesn't.
+        digest = hashlib.sha256(own.read_bytes()).hexdigest()
+        if digest != self.settings().get("dockerfile"):
+            if not sys.stdin.isatty():
+                raise Problem(f"{own} is new or changed. Run nuthouse in a terminal once to approve it")
+            say(f"{own} is new or changed:\n\n{printable(own.read_text(errors='replace'))}")
+            print("Build it, with internet access? [y/N] ", end="", file=sys.stderr, flush=True)
+            if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+                raise Problem("not built")
+            self.save(dockerfile=digest)
+        say("Building the project image from .nuthouse/Dockerfile...")
+        return build(f"nuthouse-project-{self.key}", "-f", str(own), str(self.root))
 
     def mounts(self):
-        # Without nocopy, Docker gives an empty volume the contents and owner of the image's folder.
-        return ["-v", f"{self.workspace}:/workspace:nocopy", "-v", f"{self.home}:{HOME}:nocopy"]
+        """Share the project folder itself. Git's hooks and settings run commands, so keep them read-only."""
+        for folder in (Path.home().resolve(), *Path.home().resolve().parents):
+            if self.root == folder:
+                raise Problem(f"this would share all of {self.root} with the agent. "
+                              "Run nuthouse in a project folder")
+        flags = bind(self.root, "/workspace")
+        git = self.root / ".git"
+        if git.is_dir():
+            (git / "hooks").mkdir(exist_ok=True)
+            # As a mount of its own, .git can't be swapped for another folder.
+            flags += bind(git, "/workspace/.git")
+            for name in ("hooks", "config"):
+                flags += bind(git / name, f"/workspace/.git/{name}", "readonly")
+        elif git.exists():
+            say("This is a Git worktree or submodule, so git won't work inside the container")
+        return [*flags, "-v", f"{self.home}:{HOME}:nocopy"]
+
+    def git_settings(self):
+        """Settings for git in the container: trust the shared folder, and commit as you."""
+        settings = {"safe.directory": "/workspace"}
+        for name in ("user.name", "user.email"):
+            value = subprocess.run(["git", "-C", str(self.root), "config", name],
+                                   stdout=subprocess.PIPE, text=True).stdout.strip()
+            if value:
+                settings[name] = value
+        flags = ["-e", f"GIT_CONFIG_COUNT={len(settings)}"]
+        for i, (name, value) in enumerate(settings.items()):
+            flags += ["-e", f"GIT_CONFIG_KEY_{i}={name}", "-e", f"GIT_CONFIG_VALUE_{i}={value}"]
+        return flags
+
+    def prepare(self, joined, user):
+        """Check that Docker can share the folder, and give the container's user its home."""
+        try:
+            docker("run", "--rm", "--network", "none", "--user", "0", "--entrypoint", "sh",
+                   *self.mounts(), joined, "-ec",
+                   f'[ "$(stat -c %u:%g {HOME})" = "$1" ] || chown -R "$1" {HOME}', "sh", user)
+        except Problem as error:
+            if "bind source path does not exist" not in str(error):
+                raise
+            share = self.root.parent
+            if share in (Path.home().resolve(), *Path.home().resolve().parents):
+                share = self.root
+            raise Problem(f"Docker can't see {self.root}. With Colima, share the folder that holds "
+                          f"your projects. Images and logins are kept:\n"
+                          f"  colima stop\n  colima start --mount {shlex.quote(str(share))}:w") from None
+        old = f"nuthouse-{self.key}-workspace"
+        if inspect("volume", old):
+            say(f"An older private workspace is still in the Docker volume {old}. See the README")
+
+
+def bind(source, target, *options):
+    """A mount that fails if the source is missing. Docker reads the option as a line of CSV."""
+    line = io.StringIO()
+    csv.writer(line, lineterminator="").writerow(
+        ["type=bind", f"source={source}", f"target={target}", *options])
+    return ["--mount", line.getvalue()]
+
+
+def printable(text):
+    """Text from a project, without control characters that could disguise it in a terminal."""
+    return "".join(c if c.isprintable() or c in "\n\t" else "?" for c in text)
 
 
 def run(args):
     here = Project(Path.cwd())
+    here.mounts()  # refuse an unsuitable folder before doing any work
     agent = image(args.image)
     if standalone(args.image):
-        base = here.base()
-        joined = join(f"nuthouse-run-{here.key}", base, args.image)
+        joined = join(f"nuthouse-run-{here.key}", here.base(), args.image)
     else:
         if (here.root / ".nuthouse" / "Dockerfile").is_file():
             raise Problem(f"{args.image} has no /opt/agent, so it can't be combined with "
                           ".nuthouse/Dockerfile. Use it as that file's FROM image instead")
         joined = join(f"nuthouse-run-{here.key}", args.image)
-    config = inspect("image", joined)["Config"]
     command = args.command or [*(agent["Config"].get("Entrypoint") or []),
                                *(agent["Config"].get("Cmd") or [])]
     if not command:
@@ -257,12 +296,14 @@ def run(args):
             start_proxy(args.proxy_image)
         except Problem as error:
             say(f"Models are unavailable: {error}")
-    here.prepare(joined, config.get("User") or "root")
+    # As you, so that files it makes are yours and it can write to the ones that you can.
+    user = "0:0" if args.root else f"{os.getuid()}:{os.getgid()}"
+    here.prepare(joined, user)
     internet = here.internet() if args.internet is None else args.internet
     if internet and not inspect("network", NETWORK):
         # Containers on this network can't talk to each other.
         docker("network", "create", "-o", "com.docker.network.bridge.enable_icc=false", NETWORK)
-    say(f"Internet is {'ON' if internet else 'off'} for this run")
+    say(f"Sharing {here.root}. Internet is {'ON' if internet else 'off'} for this run")
     # The join takes the agent's files only, so pass on the settings its image came with.
     flags = [flag for value in agent["Config"].get("Env") or [] if not value.startswith("PATH=")
              for flag in ("-e", value)]
@@ -272,12 +313,11 @@ def run(args):
     for value in args.env:
         flags += ["-e", value]
     return subprocess.call([
-        "docker", "run", "--rm", "--init", "-i", *terminal(), *flags,
-        "--label", f"nuthouse.project={here.root}",
+        "docker", "run", "--rm", "--init", "-i", *terminal(), *here.git_settings(), *flags,
+        "--label", f"nuthouse.project={here.root}", "--user", user,
         "--network", NETWORK if internet else "none",
         "--security-opt", "no-new-privileges", "--pids-limit", "4096",
-        "-v", f"{SOCKETS}:/run/nuthouse:ro",
-        *here.mounts(),
+        "-v", f"{SOCKETS}:/run/nuthouse:ro", *here.mounts(),
         "-w", "/workspace", "-e", f"HOME={HOME}",
         "--entrypoint", "/opt/nuthouse/bridge", joined, PORT, SOCKET, *command])
 
@@ -285,7 +325,7 @@ def run(args):
 def net(args):
     here = Project(Path.cwd())
     if args.state:
-        here.save_internet(args.state == "on")
+        here.save(internet=args.state == "on")
     say(f"Internet is {'ON' if here.internet() else 'off'} for {here.root}"
         + (". It applies from the next run" if args.state else ""))
     return 0
@@ -300,6 +340,7 @@ def parse(argv):
     one.add_argument("--net", dest="internet", action="store_true", default=None,
                      help="allow internet access for this run")
     one.add_argument("--no-net", dest="internet", action="store_false", help="no internet for this run")
+    one.add_argument("--root", action="store_true", help="run as root, to install packages for this run")
     one.add_argument("-e", "--env", action="append", default=[], metavar="NAME[=VALUE]")
     one.add_argument("--memory", help="for example 4g")
     one.add_argument("--cpus")

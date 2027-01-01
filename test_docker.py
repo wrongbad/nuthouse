@@ -33,10 +33,6 @@ class Docker:
                 out = json.dumps([{"Name": name}])
             case [_, "inspect", _]:
                 code = 1
-            case ["volume", "create", *_, name]:
-                self.volumes.add(name)
-            case ["volume", "rm", name]:
-                self.volumes.remove(name)
             case ["create", name, "true"]:
                 out = name
             case ["cp", source, "-"]:
@@ -46,7 +42,7 @@ class Docker:
             case ["run", *_] if self.fail:
                 code = 1
         text = options.get("text")
-        error = "no such object" if code else ""
+        error = (self.fail if command[1] == "run" else "no such object") if code else ""
         return subprocess.CompletedProcess(
             command, code, out if text else out.encode(), error if text else error.encode())
 
@@ -115,18 +111,67 @@ class Tests(unittest.TestCase):
         (self.root / ".nuthouse/Dockerfile").write_text("FROM x")
         self.assertEqual(self.nut("run", "plain:dev"), 1)
         self.assertIn("FROM image", self.said.getvalue())
-        self.launched("agent:dev")
 
-    def test_failed_first_copy_leaves_no_workspace(self):
-        self.docker.fail = True
-        self.assertEqual(self.nut("run", "agent:dev"), 1)
-        self.assertFalse(self.docker.volumes)
-        self.docker.fail = None
+    def test_shares_the_folder_with_git_hooks_and_settings_read_only(self):
+        call = self.launched("agent:dev")
+        self.assertIn(f"type=bind,source={self.root},target=/workspace", call)
+        self.assertFalse([part for part in call if ".git" in part and "target" in part])
+        (self.root / ".git").mkdir()
+        (self.root / ".git/config").touch()
+        call = self.launched("agent:dev")
+        for name in ("hooks", "config"):
+            self.assertIn(f"type=bind,source={self.root}/.git/{name},"
+                          f"target=/workspace/.git/{name},readonly", call)
+
+    def test_runs_as_the_host_user(self):
+        call = self.launched("agent:dev")
+        self.assertEqual(call[call.index("--user") + 1], f"{os.getuid()}:{os.getgid()}")
+        call = self.launched("--root", "agent:dev")
+        self.assertEqual(call[call.index("--user") + 1], "0:0")
+
+    def test_refuses_to_share_the_home_folder(self):
+        for home in (self.root, self.root / "user"):
+            with patch.object(Path, "home", return_value=home):
+                self.assertEqual(self.nut("run", "agent:dev"), 1)
+        self.assertFalse([c for c in self.docker.calls if c[0] == "run"])
+
+    def test_worktree_says_that_git_will_not_work(self):
+        (self.root / ".git").write_text("gitdir: /elsewhere")
         self.launched("agent:dev")
-        self.assertEqual(len(self.docker.volumes), 2)
-        self.docker.fail = True  # an existing workspace is never removed
+        self.assertIn("git won't work", self.said.getvalue())
+
+    def test_folder_that_docker_cannot_see(self):
+        self.docker.fail = "bind source path does not exist: /x"
         self.assertEqual(self.nut("run", "agent:dev"), 1)
-        self.assertEqual(len(self.docker.volumes), 2)
+        self.assertIn(f"--mount {self.root.parent}:w", self.said.getvalue())
+        with patch.object(Path, "home", return_value=self.root.parent):
+            self.nut("run", "agent:dev")
+        self.assertIn(f"--mount {self.root}:w", self.said.getvalue())
+
+    def test_changed_dockerfile_needs_approval(self):
+        (self.root / ".nuthouse").mkdir()
+        file = self.root / ".nuthouse/Dockerfile"
+        file.write_text("FROM x")
+        with patch("sys.stdin", io.StringIO("y\n")):  # not a terminal
+            self.assertEqual(self.nut("run", "agent:dev"), 1)
+        terminal = io.StringIO("n\ny\n")
+        terminal.isatty = lambda: True
+        with patch("sys.stdin", terminal):
+            self.assertEqual(self.nut("run", "agent:dev"), 1)
+            self.assertFalse([c for c in self.docker.calls if "nuthouse-project-" in str(c)])
+            self.launched("agent:dev")
+        self.launched("agent:dev")
+        self.nut("net", "on")  # other settings keep the approval
+        self.launched("agent:dev")
+        file.write_text("FROM y")
+        self.assertEqual(self.nut("run", "agent:dev"), 1)
+
+    def test_points_out_an_older_private_workspace(self):
+        self.launched("agent:dev")
+        self.assertNotIn("older private workspace", self.said.getvalue())
+        self.docker.volumes.add(f"nuthouse-{nut.Project(self.root).key}-workspace")
+        self.launched("agent:dev")
+        self.assertIn("older private workspace", self.said.getvalue())
 
 
 if __name__ == "__main__":

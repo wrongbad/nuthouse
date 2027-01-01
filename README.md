@@ -1,7 +1,7 @@
 # nuthouse
 
-Runs an agent image on a project, in a container that can reach models but not
-the internet. Your files, logins and other projects stay out of its reach.
+Runs an agent image on a project folder, in a container that can reach models but
+not the internet. Your other files, logins and projects stay out of its reach.
 Needs Python 3.11+ and the `docker` command, with Colima, Docker Desktop or
 Docker Engine behind it.
 
@@ -11,11 +11,12 @@ here as `nuthouse-vm`, described [below](#the-vm-launcher).
 ## First run on a Mac
 
     brew install colima docker
-    colima start --mount none --cpu 4 --memory 8
+    colima start --mount ~/code:w --cpu 4 --memory 8
     uv tool install --force -e .
 
-`--mount none` matters. By default Colima gives its VM write access to your home
-folder. nuthouse doesn't need that.
+Replace `~/code` with the folder that holds your projects. Without `--mount`, Colima
+gives its VM write access to your whole home folder. To change it later, run
+`colima stop`, then `colima start --mount FOLDER:w`. That keeps images and logins.
 
 Build akern and the model proxy from an akern-python checkout, then sign in.
 
@@ -30,6 +31,21 @@ Then, in any project:
 
 The first run asks for a model, such as `chatgpt/gpt-5.5` or `claude/opus`.
 After changing akern, build `akern:dev` again and the next run uses it.
+
+## Your files
+
+The agent works on the project folder itself, at `/workspace`, as your user. You see
+each change as it happens, and **it can change or delete anything in that folder**,
+including uncommitted work. Ignored files are shared both ways too, so you can open a demo
+video it makes, and it can read your `.env`.
+
+Git works, and commits carry your name. `.git/hooks` and `.git/config` are read-only,
+because they can run commands on your Mac. So commands that save settings fail, such as
+`git remote add` or `git push -u`. This guards against accidents, not a determined attack:
+an agent can still edit scripts that you run later. Review its changes first.
+
+Programs installed in the folder are for Linux. If you share a `node_modules` or `.venv`
+with your Mac, one side will not work.
 
 ## Internet
 
@@ -50,6 +66,9 @@ its context, and needs to know nothing about the agent.
     FROM node:22
     RUN apt-get update && apt-get install -y postgresql-client
 
+nuthouse shows a new or changed Dockerfile and asks before building it, because an agent
+can edit it and builds have internet access. Files that it copies in aren't shown.
+
 Without one, the project gets a small Debian image with git, curl and ripgrep.
 
 ## Agent images
@@ -68,18 +87,17 @@ Responses API, so Claude Code can't use it, and nor can Codex with Claude models
 
 | | |
 | --- | --- |
-| `/workspace` | Kept per project. Starts as a copy of the last commit, without Git history or uncommitted files |
-| `$HOME` | Kept per project: agent settings and history |
-| Everything else | Gone when the run ends. Put packages in `.nuthouse/Dockerfile` |
+| The project folder | Your own files, changed in place |
+| `$HOME` | Kept per project: agent settings |
+| Everything else | Gone when the run ends. Put packages in `.nuthouse/Dockerfile`, or use `nuthouse run --root --net` to install some for one run |
 | Logins | Kept in the `nuthouse-logins` volume, which only the proxy can see |
 
-Changes in the workspace don't reach your checkout by themselves, and there is no
-export command yet. To copy the workspace out, find its volume by project and use Docker.
+`docker volume prune -a` and `colima delete` delete agent settings and logins.
 
-    docker volume ls --filter label=nuthouse.project=$PWD
-    docker run --rm -v VOLUME:/workspace:ro akern:dev tar -C /workspace -cf - . > out.tar
+The first Docker version worked on a private copy in a volume. nuthouse names that volume
+if a project still has one. To copy it out:
 
-`docker volume prune -a` and `colima delete` delete workspaces and logins.
+    docker run --rm -v VOLUME:/old:ro akern:dev tar -C /old -cf - . > old-workspace.tar
 
 ## Limits
 
