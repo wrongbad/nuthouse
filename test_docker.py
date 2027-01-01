@@ -18,13 +18,24 @@ class Docker:
     def __init__(self, **images):
         self.images = {name.replace("_", ":"): config for name, config in images.items()}
         self.volumes, self.calls, self.fail = set(), [], None
+        self.up, self.address, self.ps = True, "unix:///var/run/docker.sock", ""
+        self.lima, self.colima = None, []  # the VM's shared folders, and the commands it got
 
     def run(self, command, **options):
+        if command[0] == "limactl":
+            vm = json.dumps({"config": {"mounts": self.lima}}) if self.lima is not None else ""
+            return subprocess.CompletedProcess(command, int(self.lima is None), vm)
         if command[0] != "docker":
             return REAL(command, **options)
         self.calls.append(command[1:])
         out, code = "", 0
         match command[1:]:
+            case ["version", *_]:
+                code = int(not self.up)
+            case ["context", "inspect", *_]:
+                out = self.address
+            case ["ps", *_]:
+                out = self.ps
             case ["image", "inspect", name] if name in self.images:
                 out = json.dumps([{"Config": self.images[name]}])
             case ["container", "inspect", nut.PROXY]:
@@ -47,6 +58,10 @@ class Docker:
             command, code, out if text else out.encode(), error if text else error.encode())
 
     def call(self, command, **_):
+        if command[0] == "colima":
+            self.colima.append(command[1:])
+            self.up = command[1] == "start"
+            return 0
         self.calls.append(command[1:])
         return 7
 
@@ -69,6 +84,14 @@ class Tests(unittest.TestCase):
             patcher = patch(target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        which = patch("shutil.which", lambda name: name if self.docker.lima is not None else None)
+        which.start()
+        self.addCleanup(which.stop)
+        self.home = self.root.parent / "home"
+        (self.home / ".colima").mkdir(parents=True)
+        home = patch.object(Path, "home", lambda: self.home)
+        home.start()
+        self.addCleanup(home.stop)
         env = patch.dict(os.environ, XDG_CONFIG_HOME=str(self.root.parent / "config"))
         env.start()
         self.addCleanup(env.stop)
@@ -143,10 +166,12 @@ class Tests(unittest.TestCase):
     def test_folder_that_docker_cannot_see(self):
         self.docker.fail = "bind source path does not exist: /x"
         self.assertEqual(self.nut("run", "agent:dev"), 1)
-        self.assertIn(f"--mount {self.root.parent}:w", self.said.getvalue())
-        with patch.object(Path, "home", return_value=self.root.parent):
-            self.nut("run", "agent:dev")
-        self.assertIn(f"--mount {self.root}:w", self.said.getvalue())
+        self.assertIn(f"Docker can't see {self.root}", self.said.getvalue())
+
+    def test_image_name_is_enough(self):
+        full, short = self.launched("--net", "agent:dev", "ls"), None
+        self.assertEqual(self.nut("--net", "agent:dev", "ls"), 7)
+        self.assertEqual(self.docker.calls[-1], full)
 
     def test_changed_dockerfile_needs_approval(self):
         (self.root / ".nuthouse").mkdir()
@@ -172,6 +197,50 @@ class Tests(unittest.TestCase):
         self.docker.volumes.add(f"nuthouse-{nut.Project(self.root).key}-workspace")
         self.launched("agent:dev")
         self.assertIn("older private workspace", self.said.getvalue())
+
+
+    def on_colima(self, *folders, up=True):
+        self.docker.up, self.docker.colima = up, []
+        self.docker.lima = [dict(location=str(f), mountPoint=str(f), writable=True) for f in folders]
+        self.docker.address = (f"unix://{self.home}/.colima/default/docker.sock" if up
+                               else "unix:///var/run/docker.sock")
+
+    def test_colima_already_shares_the_project(self):
+        self.on_colima(self.root.parent)
+        self.launched("agent:dev")
+        self.assertFalse(self.docker.colima)
+
+    def test_colima_shares_only_this_project_and_keeps_other_folders(self):
+        self.on_colima("/other")
+        self.docker.ps = f"{nut.PROXY}\tproxy"
+        self.launched("agent:dev")
+        self.assertEqual(self.docker.colima, [
+            ["stop", "--profile", "default"],
+            ["start", "--profile", "default", "--mount", "/other:w", "--mount", f"{self.root}:w"]])
+
+    def test_colima_restart_needs_consent_when_it_stops_something(self):
+        self.on_colima("/other")
+        self.docker.ps = "busy\tagent:dev"
+        self.assertEqual(self.nut("agent:dev"), 1)
+        self.assertIn("busy", self.said.getvalue())
+        self.assertFalse(self.docker.colima)
+
+    def test_stopped_colima_is_started_with_its_folders(self):
+        self.on_colima(self.root.parent, up=False)
+        self.launched("agent:dev")
+        self.assertEqual(self.docker.colima, [
+            ["start", "--profile", "default", "--mount", f"{self.root.parent}:w"]])
+        self.on_colima(up=False)
+        self.nut("proxy", "status")
+        self.assertEqual(self.docker.colima[0][-2:], ["--mount", "none"])
+
+    def test_other_docker_is_left_alone(self):
+        self.on_colima("/other")
+        self.docker.address = "unix:///Users/me/.docker/run/docker.sock"
+        self.launched("agent:dev")
+        self.docker.up = False
+        self.assertEqual(self.nut("agent:dev"), 1)
+        self.assertFalse(self.docker.colima)
 
 
 if __name__ == "__main__":

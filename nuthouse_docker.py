@@ -6,7 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
-import shlex
+import shutil
 import subprocess
 import sys
 
@@ -61,13 +61,23 @@ def inspect(kind, name):
     raise Problem(done.stderr.strip())
 
 
-def check_docker():
+def reachable():
+    """Return None if Docker answers, or the reason why it does not."""
     try:
         docker("version", "--format", "{{.Server.Version}}")
     except FileNotFoundError:
         raise Problem("the docker command is missing. On a Mac: brew install docker colima") from None
     except Problem as error:
-        raise Problem(f"{error}\nIs Docker running? With Colima: colima start") from None
+        return str(error)
+
+
+def confirm(question, default=False):
+    """Ask on the terminal. Without one, the answer is no."""
+    if not sys.stdin.isatty():
+        return False
+    print(f"{question} [{'Y/n' if default else 'y/N'}] ", end="", file=sys.stderr, flush=True)
+    answer = sys.stdin.readline()
+    return default if answer == "\n" else answer.strip().lower() in ("y", "yes")
 
 
 def build(tag, *args, **options):
@@ -122,6 +132,102 @@ def join(tag, base, agent=None):
                  input=JOIN + (JOIN_AGENT if agent else ""))
 
 
+# Colima: a Linux VM that runs Docker on a Mac. It sees only the folders that are shared with it.
+
+def above_home(path):
+    """Whether a folder is the home folder or contains it, and so is too much to share."""
+    return path in (Path.home().resolve(), *Path.home().resolve().parents)
+
+
+class Colima:
+    def __init__(self, folder, profile):
+        self.profile = profile
+        name = "colima" if profile == "default" else f"colima-{profile}"
+        env = {"LIMA_HOME": str(folder / "_lima"), **os.environ}
+        # Colima's own commands don't list the shared folders, but Lima's do.
+        found = subprocess.run(["limactl", "list", "--json", name], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True, env=env)
+        self.exists = found.returncode == 0 and bool(found.stdout.strip())
+        config = json.loads(found.stdout.splitlines()[0])["config"] if self.exists else {}
+        self.shared = config.get("mounts") or []
+
+    @classmethod
+    def find(cls, running):
+        """Return the Colima that docker talks to, or would if it were started."""
+        if not shutil.which("colima") or not shutil.which("limactl"):
+            return None
+        explicit = Path(os.getenv("COLIMA_HOME") or "/nonexistent")
+        folder = explicit if explicit.exists() else Path.home() / ".colima"
+        if not folder.exists() and (xdg := os.getenv("XDG_CONFIG_HOME")):
+            folder = Path(xdg) / "colima"
+        address = os.getenv("DOCKER_HOST") or docker(
+            "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+        socket = Path(address.removeprefix("unix://"))
+        if socket.parent.parent.resolve() == folder.resolve():
+            return cls(folder, socket.parent.name)
+        # A stopped Colima leaves docker with its standard address, where nothing answers.
+        if not running and address == "unix:///var/run/docker.sock":
+            return cls(folder, "default")
+        return None
+
+    def sees(self, root):
+        return any(m.get("writable") and root.is_relative_to(Path(m["location"]).resolve())
+                   for m in self.shared)
+
+    def start(self, add=None):
+        """Start the VM, with its folders and perhaps one more. Anything else it has is kept."""
+        folders = list(self.shared)
+        if add:
+            folders = [m for m in folders if not Path(m["location"]).resolve().is_relative_to(add)]
+            for m in folders:
+                if add.is_relative_to(Path(m["location"]).resolve()):
+                    raise Problem(f"Colima shares {m['location']} read-only, and {add} is in it. "
+                                  "Change that with: colima start --edit")
+            folders.append(dict(location=str(add), writable=True))
+        options = []
+        for m in folders:
+            place = m["location"]
+            if m.get("mountPoint") not in (None, place):
+                place += ":" + m["mountPoint"]
+            options += ["--mount", csv_line(place + (":w" if m.get("writable") else ""))]
+        # With no folders named, Colima would share the whole home folder.
+        options = options or ["--mount", "none"]
+        if not self.exists:
+            options += ["--cpu", str(min(4, os.cpu_count() or 2)), "--memory", "4"]
+        say("Starting Colima...")
+        self.command("start", *options)
+
+    def command(self, verb, *options):
+        if subprocess.call(["colima", verb, "--profile", self.profile, *options], stdout=sys.stderr):
+            raise Problem(f"colima {verb} failed")
+
+
+def prepare_docker(root=None):
+    """Make sure that Docker answers, and that it can see a project folder."""
+    problem = reachable()
+    colima = Colima.find(running=not problem)
+    if not colima:
+        if problem:
+            raise Problem(f"{problem}\nIs Docker running?")
+        return
+    share = None if not root or colima.sees(root) else root
+    if not problem:
+        if not share:
+            return
+        say(f"Colima has to restart to share {root}. To avoid this, share the folder that holds your\n"
+            "projects once. The README shows how")
+        running = docker("ps", "--format", "{{.Names}}\t{{.Image}}").splitlines()
+        others = [line.replace("\t", "  ") for line in running if line.split("\t")[0] != PROXY]
+        if others:
+            say("That stops these containers:\n  " + "\n  ".join(others))
+            if not confirm("Restart Colima now?"):
+                raise Problem("not restarted. Finish those first, or run nuthouse in a terminal and say yes")
+        colima.command("stop")
+    colima.start(share)
+    if problem := reachable():
+        raise Problem(f"Colima started, but Docker does not answer: {problem}")
+
+
 # The proxy: the one container with the logins. It serves its API as a socket on a volume.
 
 def proxy_running():
@@ -150,6 +256,7 @@ def start_proxy(name):
 
 
 def manage_proxy(args):
+    prepare_docker()
     if args.action in ("start", "restart"):
         if args.action == "start" and proxy_running():
             say("The model proxy is already running")
@@ -202,22 +309,18 @@ class Project:
         # An agent can write this file, and a build has internet access even if the agent doesn't.
         digest = hashlib.sha256(own.read_bytes()).hexdigest()
         if digest != self.settings().get("dockerfile"):
-            if not sys.stdin.isatty():
-                raise Problem(f"{own} is new or changed. Run nuthouse in a terminal once to approve it")
             say(f"{own} is new or changed:\n\n{printable(own.read_text(errors='replace'))}")
-            print("Build it, with internet access? [y/N] ", end="", file=sys.stderr, flush=True)
-            if sys.stdin.readline().strip().lower() not in ("y", "yes"):
-                raise Problem("not built")
+            if not confirm("Build it, with internet access?"):
+                raise Problem("not built. Run nuthouse in a terminal and say yes to approve it")
             self.save(dockerfile=digest)
         say("Building the project image from .nuthouse/Dockerfile...")
         return build(f"nuthouse-project-{self.key}", "-f", str(own), str(self.root))
 
     def mounts(self):
         """Share the project folder itself. Git's hooks and settings run commands, so keep them read-only."""
-        for folder in (Path.home().resolve(), *Path.home().resolve().parents):
-            if self.root == folder:
-                raise Problem(f"this would share all of {self.root} with the agent. "
-                              "Run nuthouse in a project folder")
+        if above_home(self.root):
+            raise Problem(f"this would share all of {self.root} with the agent. "
+                          "Run nuthouse in a project folder")
         flags = bind(self.root, "/workspace")
         git = self.root / ".git"
         if git.is_dir():
@@ -235,7 +338,7 @@ class Project:
         settings = {"safe.directory": "/workspace"}
         for name in ("user.name", "user.email"):
             value = subprocess.run(["git", "-C", str(self.root), "config", name],
-                                   stdout=subprocess.PIPE, text=True).stdout.strip()
+                                   capture_output=True, text=True).stdout.strip()
             if value:
                 settings[name] = value
         flags = ["-e", f"GIT_CONFIG_COUNT={len(settings)}"]
@@ -252,23 +355,22 @@ class Project:
         except Problem as error:
             if "bind source path does not exist" not in str(error):
                 raise
-            share = self.root.parent
-            if share in (Path.home().resolve(), *Path.home().resolve().parents):
-                share = self.root
-            raise Problem(f"Docker can't see {self.root}. With Colima, share the folder that holds "
-                          f"your projects. Images and logins are kept:\n"
-                          f"  colima stop\n  colima start --mount {shlex.quote(str(share))}:w") from None
+            raise Problem(f"Docker can't see {self.root}. Share it in your Docker app's settings") from None
         old = f"nuthouse-{self.key}-workspace"
         if inspect("volume", old):
             say(f"An older private workspace is still in the Docker volume {old}. See the README")
 
 
-def bind(source, target, *options):
-    """A mount that fails if the source is missing. Docker reads the option as a line of CSV."""
+def csv_line(*values):
+    """Quote values for options that are read as a line of CSV."""
     line = io.StringIO()
-    csv.writer(line, lineterminator="").writerow(
-        ["type=bind", f"source={source}", f"target={target}", *options])
-    return ["--mount", line.getvalue()]
+    csv.writer(line, lineterminator="").writerow(values)
+    return line.getvalue()
+
+
+def bind(source, target, *options):
+    """A mount that fails if the source is missing."""
+    return ["--mount", csv_line("type=bind", f"source={source}", f"target={target}", *options)]
 
 
 def printable(text):
@@ -279,6 +381,7 @@ def printable(text):
 def run(args):
     here = Project(Path.cwd())
     here.mounts()  # refuse an unsuitable folder before doing any work
+    prepare_docker(here.root)
     agent = image(args.image)
     if standalone(args.image):
         joined = join(f"nuthouse-run-{here.key}", here.base(), args.image)
@@ -332,7 +435,8 @@ def net(args):
 
 
 def parse(argv):
-    parser = argparse.ArgumentParser(prog="nuthouse", description=__doc__)
+    parser = argparse.ArgumentParser(
+        prog="nuthouse", description=__doc__, epilog="nuthouse IMAGE is short for nuthouse run IMAGE.")
     commands = parser.add_subparsers(dest="verb", required=True)
     proxy_image = dict(default=os.getenv("NUTHOUSE_PROXY_IMAGE", "akern-proxy:dev"),
                        help="the proxy's image (default: %(default)s)")
@@ -363,10 +467,11 @@ def parse(argv):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] not in ("run", "net", "proxy", "-h", "--help"):
+        argv.insert(0, "run")  # nuthouse IMAGE is short for nuthouse run IMAGE
     args = parse(argv)
     try:
-        if args.verb != "net":
-            check_docker()
         return args.call(args)
     except KeyboardInterrupt:
         return 130

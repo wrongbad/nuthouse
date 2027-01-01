@@ -11,26 +11,43 @@ here as `nuthouse-vm`, described [below](#the-vm-launcher).
 ## First run on a Mac
 
     brew install colima docker
-    colima start --mount ~/code:w --cpu 4 --memory 8
     uv tool install --force -e .
-
-Replace `~/code` with the folder that holds your projects. Without `--mount`, Colima
-gives its VM write access to your whole home folder. To change it later, run
-`colima stop`, then `colima start --mount FOLDER:w`. That keeps images and logins.
 
 Build akern and the model proxy from an akern-python checkout, then sign in.
 
+    colima start --mount ~/code:w --cpu 4 --memory 8
     docker build -t akern:dev path/to/akern-python
     docker build -t akern-proxy:dev --target proxy path/to/akern-python
     nuthouse proxy login chatgpt    # or: nuthouse proxy login claude
 
 Then, in any project:
 
-    nuthouse run akern:dev          # the image's own command, akern-tui
-    nuthouse run akern:dev bash     # or any other
+    cd project
+    nuthouse akern:dev              # the image's own command, akern-tui
+    nuthouse akern:dev bash         # or any other
 
 The first run asks for a model, such as `chatgpt/gpt-5.5` or `claude/opus`.
 After changing akern, build `akern:dev` again and the next run uses it.
+
+`nuthouse IMAGE` is short for `nuthouse run IMAGE`, and options go before the image.
+
+## Sharing folders with Colima
+
+Colima runs Docker in a Linux VM, which sees only the folders you share with it. nuthouse
+starts Colima if it is stopped, and shares a project the first time you run there.
+Sharing a new folder restarts the VM, so nuthouse asks first if that would stop other
+containers.
+
+**Recommended: share the folder that holds your projects, once.** Then there are no restarts.
+In this example that is `~/code`.
+
+    colima stop
+    colima start --mount ~/code:w
+
+This keeps images and logins, but replaces the list of shared folders. It decides what the
+VM can see. Each container still gets only the project you ran nuthouse in.
+
+Don't start Colima without `--mount`. It then shares your whole home folder, writable.
 
 ## Your files
 
@@ -52,8 +69,8 @@ with your Mac, one side will not work.
 Off by default.
 
     nuthouse net on                 # saved for this project, from the next run
-    nuthouse run --net akern:dev    # this run only
-    nuthouse run --no-net akern:dev
+    nuthouse --net akern:dev        # this run only
+    nuthouse --no-net akern:dev
 
 With internet on, an agent can send anything it can read to anyone, and may reach
 devices on your local network. It never sees the proxy's logins either way.
@@ -89,7 +106,7 @@ Responses API, so Claude Code can't use it, and nor can Codex with Claude models
 | --- | --- |
 | The project folder | Your own files, changed in place |
 | `$HOME` | Kept per project: agent settings |
-| Everything else | Gone when the run ends. Put packages in `.nuthouse/Dockerfile`, or use `nuthouse run --root --net` to install some for one run |
+| Everything else | Gone when the run ends. Put packages in `.nuthouse/Dockerfile`, or use `nuthouse --root --net IMAGE` to install some for one run |
 | Logins | Kept in the `nuthouse-logins` volume, which only the proxy can see |
 
 `docker volume prune -a` and `colima delete` delete agent settings and logins.
