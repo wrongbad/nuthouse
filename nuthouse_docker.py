@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -44,6 +45,19 @@ ENV PATH=/opt/agent/bin:$PATH
 
 class Problem(Exception):
     """Something the user can act on."""
+
+
+def advice(error):
+    """Name the fix for a failure whose message does not."""
+    # Docker Desktop names its own login helper in docker's settings, and that stays there when
+    # the app is removed. Every download then fails, of public images too.
+    helper = re.search(r'docker-credential-([\w.-]+)"?: executable file not found', error)
+    if not helper:
+        return ""
+    config = Path(os.getenv("DOCKER_CONFIG") or Path.home() / ".docker") / "config.json"
+    return (f"\n\nDocker's settings name a login helper that isn't installed. In {config},\n"
+            f"remove the \"credsStore\" or \"credHelpers\" entry for \"{helper[1]}\", then try again. "
+            "Public images need no login")
 
 
 def docker(*args, text=True, **options):
@@ -106,8 +120,11 @@ def image(name):
     found = inspect("image", name)
     if not found:
         say(f"Pulling {name}...")
-        if subprocess.run(["docker", "pull", "-q", name], stdout=subprocess.DEVNULL).returncode:
-            raise Problem(f"there is no image {name}. Build or tag it first, or check the name")
+        try:
+            docker("pull", "-q", name)
+        except Problem as error:
+            raise Problem(f"{error}\ncould not get the image {name}. If it is your own, build or tag it "
+                          "first, or check the name") from None
         found = inspect("image", name)
     return found
 
@@ -632,7 +649,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 130
     except (Problem, OSError, ValueError, subprocess.CalledProcessError) as error:
-        say(f"nuthouse: {error}")
+        say(f"nuthouse: {error}{advice(str(error))}")
         return 1
 
 

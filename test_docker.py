@@ -52,10 +52,10 @@ class Docker:
                 code = int("agent" not in source.split(":/opt")[0])
             case ["build", "-t", tag, *_]:
                 self.images.setdefault(tag, {"User": "dev"})
-            case ["run", *_] if self.fail:
+            case ["run" | "pull", *_] if self.fail:
                 code = 1
         text = options.get("text")
-        error = (self.fail if command[1] == "run" else "no such object") if code else ""
+        error = (self.fail if command[1] in ("run", "pull") else "no such object") if code else ""
         return subprocess.CompletedProcess(
             command, code, out if text else out.encode(), error if text else error.encode())
 
@@ -296,6 +296,16 @@ class Tests(unittest.TestCase):
         self.docker.address = "unix:///Users/me/.docker/run/docker.sock"
         self.launched("agent:dev")
         self.assertFalse(self.docker.colima)
+
+    def test_missing_login_helper_is_explained(self):
+        self.docker.fail = ('error getting credentials - err: exec: "docker-credential-desktop": '
+                            'executable file not found in $PATH, out: ``')
+        self.assertEqual(self.nut("other:dev"), 1)
+        self.assertIn('entry for "desktop"', self.said.getvalue())
+        self.docker.fail = "pull access denied"
+        self.assertEqual(self.nut("other:dev"), 1)
+        self.assertIn("pull access denied\ncould not get", self.said.getvalue())
+        self.assertNotIn("login helper", self.said.getvalue())
 
 
 if __name__ == "__main__":

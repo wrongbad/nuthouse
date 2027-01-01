@@ -18,6 +18,11 @@ none, Colima is a free one without an app:
     brew install colima docker
     colima start --mount ~/code:w --cpu 4 --memory 8
 
+If a build fails with `"docker-credential-desktop": executable file not found`, Docker's settings
+still name a login helper from Docker Desktop. Remove the `"credsStore": "desktop"` entry from
+`~/.docker/config.json`. Logins that Docker Desktop saved then need a new `docker login`, but
+public images need none.
+
 Build akern and the model proxy from an akern-python checkout.
 
     docker build -t akern:dev path/to/akern-python
