@@ -18,11 +18,10 @@ none, Colima is a free one without an app:
     brew install colima docker
     colima start --mount ~/code:w --cpu 4 --memory 8
 
-Build akern and the model proxy from an akern-python checkout, then sign in.
+Build akern and the model proxy from an akern-python checkout.
 
     docker build -t akern:dev path/to/akern-python
     docker build -t akern-proxy:dev --target proxy path/to/akern-python
-    nuthouse proxy login chatgpt    # or: nuthouse proxy login claude
 
 Then, in any project:
 
@@ -30,7 +29,9 @@ Then, in any project:
     nuthouse akern:dev              # the image's own command, akern-tui
     nuthouse akern:dev bash         # or any other
 
-The first run asks for a model, such as `chatgpt/gpt-5.5` or `claude/opus`.
+The first run asks for a provider, signs you in with a link for your browser, and lists
+its models. The login stays with the proxy, so other projects can use it too. Providers with
+an API key need `nuthouse proxy login NAME` on your Mac, as does switching accounts.
 After changing akern, build `akern:dev` again and the next run uses it.
 
 `nuthouse IMAGE` is short for `nuthouse run IMAGE`, and options go before the image.
