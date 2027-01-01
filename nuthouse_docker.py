@@ -345,28 +345,53 @@ def relay(path, env):
 
 # The proxy: the one container with the logins. It serves its API as a socket on a volume.
 
-def proxy_running():
-    """Whether the proxy runs, with this version's bridge."""
+def proxy_state(name):
+    """Return "current", "outdated" or None if it isn't running. Rebuilding its image outdates it."""
     found = inspect("container", PROXY)
-    return bool(found and found["State"]["Running"]
-                and (found["Config"].get("Labels") or {}).get("nuthouse.bridge") == bridge_image())
+    if not found or not found["State"]["Running"]:
+        return None
+    labels = found["Config"].get("Labels") or {}
+    built = inspect("image", name)
+    # Without the image there is nothing newer to replace it with.
+    same = not built or labels.get("nuthouse.image") == built["Id"]
+    return "current" if same and labels.get("nuthouse.bridge") == bridge_image() else "outdated"
+
+
+def ensure_proxy(name):
+    """Start the proxy, or replace an outdated one. Returns whether it was already there."""
+    state = proxy_state(name)
+    if state == "outdated":
+        others = docker("ps", "--filter", "label=nuthouse.project", "--format",
+                        '{{.Label "nuthouse.project"}}').splitlines()
+        if (inspect("container", PROXY) or {}).get("ExecIDs"):
+            others.append("a project with its own VM, or a sign-in")
+        say("The running model proxy is older than its image")
+        if others:
+            say("Replacing it interrupts model requests in progress from:\n  " + "\n  ".join(others))
+            if not confirm("Replace it now?", default=True):
+                say("Keeping the older one. To replace it later: nuthouse proxy restart")
+                return True
+    if state != "current":
+        start_proxy(name)
+    return state == "current"
 
 
 def start_proxy(name):
     if not inspect("image", name):
         raise Problem(f"there is no proxy image {name}. Build it from an akern-python checkout:\n"
                       f"  docker build -t {name} --target proxy path/to/akern-python")
-    if inspect("container", PROXY):
-        docker("rm", "-f", PROXY)
     say("Starting the model proxy...")
     joined = join("nuthouse-run-proxy", name)
-    config = inspect("image", name)["Config"]
+    built = inspect("image", name)
+    config = built["Config"]
     user = config.get("User") or "root"
     # A new volume belongs to root. The proxy's user has to create a socket there.
     docker("run", "--rm", "--network", "none", "--user", "0", "--entrypoint", "chown",
            "-v", f"{SOCKETS}:/run/nuthouse", joined, user, "/run/nuthouse")
-    docker("run", "-d", "--init", "--name", PROXY,
-           "--label", f"nuthouse.bridge={bridge_image()}", "--restart", "unless-stopped",
+    if inspect("container", PROXY):
+        docker("rm", "-f", PROXY)
+    docker("run", "-d", "--init", "--name", PROXY, "--label", f"nuthouse.bridge={bridge_image()}",
+           "--label", f"nuthouse.image={built['Id']}", "--restart", "unless-stopped",
            "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
            "-v", f"{SOCKETS}:/run/nuthouse", "-v", f"{LOGINS}:{config.get('WorkingDir') or '/root'}",
            "--entrypoint", "/opt/nuthouse/bridge", joined, SOCKET, PORT,
@@ -375,21 +400,25 @@ def start_proxy(name):
 
 def manage_proxy(args):
     prepare_docker()
-    if args.action in ("start", "restart"):
-        if args.action == "start" and proxy_running():
+    if args.action == "restart":
+        start_proxy(args.image)
+    elif args.action == "start":
+        if ensure_proxy(args.image):
             say("The model proxy is already running")
-        else:
-            start_proxy(args.image)
     elif args.action == "stop":
         if inspect("container", PROXY):
             docker("rm", "-f", PROXY)
         say("The model proxy is stopped. Logins are kept")
     else:
-        if not proxy_running():
-            if args.action == "status":
+        if args.action == "status":
+            state = proxy_state(args.image)
+            if not state:
                 say("The model proxy is stopped")
                 return 1
-            start_proxy(args.image)
+            if state == "outdated":
+                say("The running model proxy is older than its image. To replace it: nuthouse proxy restart")
+        else:
+            ensure_proxy(args.image)
         command = ["akern-proxy", args.action, *([args.account] if args.account else [])]
         return subprocess.call(["docker", "exec", "-i", *terminal(), PROXY, *command])
     return 0
@@ -513,11 +542,10 @@ def run(args):
                                *(agent["Config"].get("Cmd") or [])]
     if not command:
         raise Problem(f"{args.image} has no default command, so name one")
-    if not proxy_running():
-        try:
-            start_proxy(args.proxy_image)
-        except Problem as error:
-            say(f"Models are unavailable: {error}")
+    try:
+        ensure_proxy(args.proxy_image)
+    except Problem as error:
+        say(f"Could not start the current model proxy: {error}")
     if vm:
         with vm.use(joined) as model:
             return launch(args, here, agent, joined, command, model)

@@ -19,6 +19,7 @@ class Docker:
         self.images = {name.replace("_", ":"): config for name, config in images.items()}
         self.volumes, self.calls, self.fail = set(), [], None
         self.up, self.address, self.ps = True, "unix:///var/run/docker.sock", ""
+        self.proxy, self.execs = {}, None  # its labels, if not the current ones
         self.lima, self.colima = None, []  # the VM's shared folders, and the commands it got
 
     def run(self, command, **options):
@@ -37,10 +38,10 @@ class Docker:
             case ["ps", *_]:
                 out = self.ps
             case ["image", "inspect", name] if name in self.images:
-                out = json.dumps([{"Config": self.images[name]}])
+                out = json.dumps([{"Id": f"id-{name}", "Config": self.images[name]}])
             case ["container", "inspect", nut.PROXY]:
-                out = json.dumps([{"State": {"Running": True}, "Config": {
-                    "Labels": {"nuthouse.bridge": nut.bridge_image()}}}])
+                out = json.dumps([{"State": {"Running": True}, "ExecIDs": self.execs,
+                    "Config": {"Labels": {"nuthouse.bridge": nut.bridge_image(), **self.proxy}}}])
             case ["volume", "inspect", name] if name in self.volumes:
                 out = json.dumps([{"Name": name}])
             case [_, "inspect", _]:
@@ -171,6 +172,28 @@ class Tests(unittest.TestCase):
         self.docker.fail = "bind source path does not exist: /x"
         self.assertEqual(self.nut("run", "agent:dev"), 1)
         self.assertIn(f"Docker can't see {self.root}", self.said.getvalue())
+
+    def test_rebuilt_proxy_image_replaces_the_running_proxy(self):
+        self.docker.images["akern-proxy:dev"] = {"Cmd": ["serve"]}
+
+        def started(answer=None):
+            self.docker.calls.clear()
+            with patch.object(nut, "confirm", return_value=answer) as confirm:
+                self.nut("agent:dev")
+            self.assertEqual(confirm.called, answer is not None)
+            return ["rm", "-f", nut.PROXY] in self.docker.calls
+
+        self.assertTrue(started())  # made before images were recorded, and nothing else runs
+        self.docker.ps = "/other/project"
+        self.assertFalse(started(answer=False))
+        self.assertTrue(started(answer=True))
+        self.docker.ps, self.docker.execs = "", ["one"]
+        self.assertFalse(started(answer=False))
+        self.docker.proxy = {"nuthouse.image": "id-akern-proxy:dev"}
+        self.assertFalse(started())
+        self.docker.proxy = {"nuthouse.image": "id-old"}
+        del self.docker.images["akern-proxy:dev"]
+        self.assertFalse(started())
 
     def test_image_name_is_enough(self):
         full, short = self.launched("--net", "agent:dev", "ls"), None

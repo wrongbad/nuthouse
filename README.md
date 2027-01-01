@@ -32,7 +32,8 @@ Then, in any project:
 The first run asks for a provider, signs you in with a link for your browser, and lists
 its models. The login stays with the proxy, so other projects can use it too. Providers with
 an API key need `nuthouse proxy login NAME` on your Mac, as does switching accounts.
-After changing akern, build `akern:dev` again and the next run uses it.
+After changing akern, build both images again. The next run uses them, and replaces a running
+proxy that is older than its image. It asks first if that could interrupt another project.
 
 `nuthouse IMAGE` is short for `nuthouse run IMAGE`, and options go before the image.
 
