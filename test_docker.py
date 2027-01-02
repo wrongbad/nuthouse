@@ -4,6 +4,8 @@ import io
 import json
 import os
 from pathlib import Path
+import queue
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -194,6 +196,35 @@ class Tests(unittest.TestCase):
         self.docker.proxy = {"nuthouse.image": "id-old"}
         del self.docker.images["akern-proxy:dev"]
         self.assertFalse(started())
+
+    def test_published_port_reaches_the_container_without_a_network(self):
+        with socket.create_server(("127.0.0.1", 0)) as free:
+            port = free.getsockname()[1]
+        piped, real = queue.Queue(), subprocess.Popen
+
+        def start(command, **options):
+            return piped.put(command) if command[0] == "docker" else real(command, **options)
+
+        with patch("subprocess.Popen", start):
+            call = self.launched("-p", f"{port}:6767", "agent:dev")
+            socket.create_connection(("127.0.0.1", port)).close()
+            pipe = piped.get(timeout=5)
+        self.assertEqual(self.network(call), "none")
+        self.assertEqual(pipe, ["docker", "exec", "-i", call[call.index("--name") + 1],
+                                "/opt/nuthouse/bridge", "-", "localhost:6767"])
+
+    def test_port_that_is_taken_stops_the_run_early(self):
+        with socket.create_server(("127.0.0.1", 0)) as taken:
+            self.assertEqual(self.nut("-p", str(taken.getsockname()[1]), "agent:dev"), 1)
+        self.assertIn("-p OTHER:PORT", self.said.getvalue())
+        self.assertFalse(self.docker.calls)
+
+    def test_port_numbers(self):
+        self.assertEqual(nut.ports("6767"), (6767, 6767))
+        self.assertEqual(nut.ports("8000:6767"), (8000, 6767))
+        for bad in ("", "x", "0", "65536", "1:", ":1:2", "0.0.0.0:1:2"):
+            with self.assertRaises(ValueError):
+                nut.ports(bad)
 
     def test_image_name_is_enough(self):
         full, short = self.launched("--net", "agent:dev", "ls"), None

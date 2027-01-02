@@ -110,6 +110,18 @@ Off by default.
 With internet on, an agent can send anything it can read to anyone, and may reach
 devices on your local network. It never sees the proxy's logins either way.
 
+## Opening a server in your browser
+
+    nuthouse -p 6767 IMAGE          # then open http://127.0.0.1:6767
+    nuthouse -p 8000:6767 IMAGE     # the same server, at http://127.0.0.1:8000
+
+`-p` opens a port of the container on your Mac, with internet on or off and with `--vm`. Repeat it
+for more ports. Only your Mac can connect, not your network, and the container gets no access
+to anything else. The server can listen on the container's `127.0.0.1`, as most do by default.
+
+The page comes from the container, so trust it as much as the agent. Browsers share cookies
+between ports of one address, so it also gets those of other servers you use at `127.0.0.1`.
+
 ## Project dependencies
 
 Put a Dockerfile in `.nuthouse/Dockerfile`. It is built with the project folder as

@@ -296,7 +296,9 @@ class ProjectVM:
         try:
             self.load(joined, f"{joined}:{digest}", main)
             with tempfile.TemporaryDirectory(prefix="nut-", dir="/tmp") as folder:
-                relay(f"{folder}/model.sock", main)
+                server = socket.socket(socket.AF_UNIX)
+                server.bind(f"{folder}/model.sock")
+                relay(server, PROXY, PORT, main)
                 inside = f"/tmp/{Path(folder).name}.sock"
                 tunnel = subprocess.Popen(
                     [*colima.ssh[:-1], "-N", "-o", "ControlMaster=no", "-o", "ControlPath=none",
@@ -343,21 +345,37 @@ class ProjectVM:
                 docker("image", "rm", name)
 
 
-def relay(path, env):
-    """Serve the model proxy on a socket here, by running a pipe into its container for each call."""
-    server = socket.socket(socket.AF_UNIX)
-    server.bind(path)
+def relay(server, container, address, env):
+    """Connect a socket here to an address in a container, by running a pipe into it for each call."""
     server.listen(32)
 
     def serve():
         while True:
             client, _ = server.accept()
             with client:
-                subprocess.Popen(["docker", "exec", "-i", PROXY, "/opt/nuthouse/bridge", "-", PORT],
+                subprocess.Popen(["docker", "exec", "-i", container, "/opt/nuthouse/bridge", "-", address],
                                  stdin=client, stdout=client, stderr=subprocess.DEVNULL, env=env,
                                  start_new_session=True)
 
     threading.Thread(target=serve, daemon=True).start()
+
+
+def ports(text):
+    """Read [HOST:]PORT, as two numbers."""
+    here, _, inside = text.rpartition(":")
+    pair = int(here or inside), int(inside)
+    if not all(0 < port < 65536 for port in pair):
+        raise ValueError
+    return pair
+
+
+def listen(port):
+    """Take a port on this computer, out of reach of the network."""
+    try:
+        return socket.create_server(("127.0.0.1", port))
+    except OSError as error:
+        raise Problem(f"can't use port {port} here: {os.strerror(error.errno)}. "
+                      "To use another: -p OTHER:PORT") from None
 
 
 # The proxy: the one container with the logins. It serves its API as a socket on a volume.
@@ -545,6 +563,7 @@ def printable(text):
 def run(args):
     here = Project(Path.cwd())
     here.mounts()  # refuse an unsuitable folder before doing any work
+    args.publish = [(listen(port), inside) for port, inside in args.publish]
     vm = ProjectVM(here) if args.vm else None
     prepare_docker(None if vm else here.root)
     agent = image(args.image)
@@ -587,8 +606,13 @@ def launch(args, here, agent, joined, command, model):
             flags += [f"--{name}", value]
     for value in args.env:
         flags += ["-e", value]
+    name = f"nuthouse-{here.key[:8]}-{os.getpid()}"
+    # Docker can't publish a port of a container without a network, and this works either way.
+    for server, inside in args.publish:
+        say(f"Port {inside} in the container is at 127.0.0.1:{server.getsockname()[1]} here")
+        relay(server, name, f"localhost:{inside}", dict(os.environ))
     return subprocess.call([
-        "docker", "run", "--rm", "--init", "-i", *terminal(), *here.git_settings(), *flags,
+        "docker", "run", "--rm", "--init", "--name", name, "-i", *terminal(), *here.git_settings(), *flags,
         "--label", f"nuthouse.project={here.root}", "--user", user,
         "--network", NETWORK if internet else "none",
         "--security-opt", "no-new-privileges", "--pids-limit", "4096",
@@ -619,6 +643,8 @@ def parse(argv):
     one.add_argument("--vm", action="store_true", help="give this project a VM of its own, with Colima")
     one.add_argument("--root", action="store_true", help="run as root, to install packages for this run")
     one.add_argument("-e", "--env", action="append", default=[], metavar="NAME[=VALUE]")
+    one.add_argument("-p", "--publish", action="append", default=[], type=ports, metavar="[HOST:]PORT",
+                     help="open a port of the container on this computer only, at 127.0.0.1")
     one.add_argument("--memory", help="for example 4g")
     one.add_argument("--cpus")
     one.add_argument("--proxy-image", **proxy_image)
